@@ -305,12 +305,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             )
 
         # 1b. Inspect direct user/system conversation turns for Prompt Injection / Jailbreak attacks
-        user_sys_prompt = "\n".join(
+        raw_user_sys = "\n".join(
             m.extract_text() for m in payload.messages if m.role not in ("tool", "function")
         )
+        user_sys_prompt = PolicyEngine._RAG_BLOCK_RE.sub("", raw_user_sys)
         injection_scan = gw.security.score_prompt_injection(user_sys_prompt)
 
-        if injection_scan.blocked:
+        if injection_scan.blocked and gw.tool_firewall.runtime_rules.get(
+            "RULE_DIRECT_INJECTION", True
+        ):
             elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             gw.blocked_attacks += 1
             safe_preview, _ = gw.security.redact_pii(combined_raw_prompt)
@@ -961,6 +964,59 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "total_sla_downtime_prevented_minutes": gw.runbooks.total_downtime_prevented_minutes,
             "active_capacity_warnings": [w.to_dict() for w in gw.forecaster.warnings],
             "incidents": [inc.to_dict() for inc in gw.runbooks.incidents],
+        }
+
+    @app_instance.get("/api/guardrails/policies")
+    async def get_guardrail_policies(request: Request) -> dict[str, Any]:
+        """Return interactive guardrail rules and their live ON/OFF status."""
+        gw: GatewayState = request.app.state.gateway
+        rules = gw.tool_firewall.get_runtime_rules()
+        return {
+            "rules": rules,
+            "all_strict": all(r["enabled"] for r in rules),
+        }
+
+    @app_instance.post("/api/guardrails/policies")
+    async def update_guardrail_policy(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Toggle an individual strict guardrail rule ON or OFF during live security demos."""
+        gw: GatewayState = request.app.state.gateway
+        if payload.get("reset") is True:
+            rules = gw.tool_firewall.reset_runtime_rules()
+            gw.record_action(
+                agent="ToolFirewall",
+                action_type="guardrail_policies_reset",
+                severity="info",
+                description="Restored all interactive Agent Guardrail rules to STRICT ON.",
+                metadata={"rules": gw.tool_firewall.runtime_rules},
+            )
+            return {"status": "ok", "rules": rules, "all_strict": True}
+
+        rule_id = str(payload.get("rule_id") or "")
+        enabled = bool(payload.get("enabled", True))
+        try:
+            rules = gw.tool_firewall.set_runtime_rule(rule_id=rule_id, enabled=enabled)
+        except ValueError as err:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error": {"message": str(err), "code": "invalid_rule_id"}},
+            )
+
+        gw.record_action(
+            agent="ToolFirewall",
+            action_type="guardrail_policy_toggled",
+            severity="info" if enabled else "warning",
+            description=(
+                f"Guardrail rule '{rule_id}' toggled {'ON (STRICT ENFORCEMENT)' if enabled else 'OFF (DEMO BYPASS MODE)'}."
+            ),
+            metadata={"rule_id": rule_id, "enabled": enabled},
+        )
+        return {
+            "status": "ok",
+            "rules": rules,
+            "all_strict": all(r["enabled"] for r in rules),
         }
 
     @app_instance.post("/api/redteam/run")

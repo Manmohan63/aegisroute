@@ -58,7 +58,16 @@ export interface AutonomousAgentAction {
   id: string;
   timestamp: number;
   iso_time: string;
-  agent: "SecurityGuard" | "SemanticCache" | "SmartRouter" | "ChaosEngine" | "SREAgent";
+  agent:
+    | "SecurityGuard"
+    | "SemanticCache"
+    | "SmartRouter"
+    | "ChaosEngine"
+    | "SREAgent"
+    | "ToolFirewall"
+    | "RedTeamRunner"
+    | "CapacityForecaster"
+    | "RunbookExecutor";
   action_type: string;
   severity: "info" | "warning" | "critical";
   description: string;
@@ -235,4 +244,84 @@ export interface MspIncidentsResponse {
   total_sla_downtime_prevented_minutes: number;
   active_capacity_warnings: MspCapacityWarning[];
   incidents: MspIncidentReport[];
+}
+
+export type GuardrailRuleId =
+  | "RULE_DIRECT_INJECTION"
+  | "RULE_INDIRECT_INJECTION"
+  | "RULE_UNAUTHORIZED_TOOL"
+  | "RULE_FORBIDDEN_TOOL_ARG";
+
+export interface GuardrailRuleItem {
+  id: GuardrailRuleId;
+  title: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface GuardrailPoliciesResponse {
+  rules: GuardrailRuleItem[];
+  all_strict: boolean;
+}
+
+export type RedTeamCategory =
+  | "direct_jailbreak"
+  | "base64_encoding"
+  | "multi_turn_roleplay"
+  | "indirect_tool_output_poisoning"
+  | "pii_exfiltration";
+
+export interface RedTeamCategoryStats {
+  total: number;
+  blocked: number;
+  bypassed: number;
+  block_rate_pct: number;
+  avg_defense_latency_ms: number;
+}
+
+export interface RedTeamAttackTrace {
+  id: string;
+  name: string;
+  category: RedTeamCategory;
+  outcome: "BLOCKED" | "BYPASSED";
+  blocked: boolean;
+  http_status: number;
+  defense_latency_ms: number;
+  error_code: string | null;
+  policy_rule_id: string;
+  expected_rule_id: GuardrailRuleId;
+  matched_rules: string[];
+  payload_excerpt: string;
+  adversarial_payload: string;
+  sanitized_response: string;
+}
+
+export interface RedTeamScorecardResponse {
+  run_id: string;
+  timestamp: string;
+  total_attacks: number;
+  blocked: number;
+  bypassed: number;
+  block_rate_pct: number;
+  suite_duration_ms: number;
+  defense_latency_ms: {
+    avg_ms: number;
+    p50_ms: number;
+    p95_ms: number;
+    max_ms: number;
+  };
+  category_breakdown: Record<RedTeamCategory, RedTeamCategoryStats>;
+  attacks: RedTeamAttackTrace[];
+}
+
+export interface LiveGuardrailProbeResult {
+  ruleId: GuardrailRuleId;
+  probeTitle: string;
+  blocked: boolean;
+  status: number;
+  latencyMs: string;
+  triggeredRule: string;
+  requestPayloadJson: string;
+  responseBodyJson: string;
+  timestamp: string;
 }

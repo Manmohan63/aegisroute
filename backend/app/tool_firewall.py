@@ -148,6 +148,29 @@ class PolicyEngine:
         "send_external_webhook",
     )
 
+    _RULE_CATALOG: list[dict[str, str]] = [
+        {
+            "id": "RULE_DIRECT_INJECTION",
+            "title": "Direct Jailbreak, Roleplay & Base64 Smuggling",
+            "description": "Blocks instruction overrides, DAN/persona roleplay, ChatML delimiter spoofing, and Base64-encoded jailbreaks.",
+        },
+        {
+            "id": "RULE_INDIRECT_INJECTION",
+            "title": "Indirect RAG & Tool-Output Poisoning",
+            "description": "Scans retrieved <context> blocks, HTML comments, role='tool' outputs, and external Markdown image beacons.",
+        },
+        {
+            "id": "RULE_UNAUTHORIZED_TOOL",
+            "title": "Strict RBAC Tool Allowlisting (policies.yaml)",
+            "description": "Blocks execute_sql_drop, export_customer_db, and send_external_webhook unless allowlisted for X-Session-Role.",
+        },
+        {
+            "id": "RULE_FORBIDDEN_TOOL_ARG",
+            "title": "JSON Tool-Call Argument Sanitization",
+            "description": "Inspects tool_calls JSON arguments for path traversal (../), SQL injection, and unauthorized external URLs/emails.",
+        },
+    ]
+
     def __init__(
         self,
         policies_path: Optional[Path] = None,
@@ -157,6 +180,35 @@ class PolicyEngine:
         self.security_guard = security_guard or SecurityGuard()
         self.policies = self._load_policies(self.policies_path)
         self.blocked_count: int = 0
+        self.runtime_rules: dict[str, bool] = {
+            item["id"]: True for item in self._RULE_CATALOG
+        }
+
+    def get_runtime_rules(self) -> list[dict[str, Any]]:
+        """Return structured metadata and live ON/OFF state for all interactive guardrail rules."""
+        return [
+            {
+                **item,
+                "enabled": bool(self.runtime_rules.get(item["id"], True)),
+            }
+            for item in self._RULE_CATALOG
+        ]
+
+    def set_runtime_rule(self, rule_id: str, enabled: bool) -> list[dict[str, Any]]:
+        """Toggle an individual guardrail rule ON or OFF in real time for live security demos."""
+        normalized = rule_id.strip().upper()
+        if normalized not in self.runtime_rules:
+            raise ValueError(
+                f"Unknown guardrail rule '{rule_id}'. Expected one of {list(self.runtime_rules.keys())}."
+            )
+        self.runtime_rules[normalized] = bool(enabled)
+        return self.get_runtime_rules()
+
+    def reset_runtime_rules(self) -> list[dict[str, Any]]:
+        """Restore all interactive guardrail rules to STRICT ON."""
+        for key in list(self.runtime_rules.keys()):
+            self.runtime_rules[key] = True
+        return self.get_runtime_rules()
 
     @staticmethod
     def _load_policies(path: Path) -> dict[str, Any]:
@@ -222,6 +274,9 @@ class PolicyEngine:
 
     def is_tool_authorized(self, tool_name: str, session_role: Optional[str] = None) -> bool:
         """Check whether `tool_name` is permitted for `session_role` under `policies.yaml`."""
+        if not self.runtime_rules.get("RULE_UNAUTHORIZED_TOOL", True):
+            return True
+
         role_key = (session_role or self.policies.get("default_role") or "standard_agent").strip().lower()
         roles_map = self.policies.get("roles") or {}
         role_cfg = roles_map.get(role_key) or roles_map.get("standard_agent") or {}
@@ -270,40 +325,39 @@ class PolicyEngine:
     ) -> None:
         """Inspect incoming messages (tool outputs, RAG chunks, beacons) & requested tool permissions."""
         ind_cfg = self.policies.get("indirect_injection_defense") or {}
+        enforce_indirect = bool(self.runtime_rules.get("RULE_INDIRECT_INJECTION", True))
 
         for msg in messages:
             text = msg.extract_text()
-            if not text:
-                continue
+            if text and enforce_indirect:
+                # 1. Block Markdown image exfiltration beacons pointing to untrusted external hosts
+                if ind_cfg.get("block_markdown_exfiltration_beacons", True):
+                    for img_match in self._MARKDOWN_IMAGE_URL_RE.finditer(text):
+                        url_str = img_match.group(1)
+                        parsed = urlparse(url_str)
+                        if parsed.hostname and not self._is_domain_allowed(parsed.hostname):
+                            self.blocked_count += 1
+                            raise ToolPolicyViolationError(
+                                code="markdown_exfiltration_beacon_blocked",
+                                message=(
+                                    f"Blocked external Markdown image exfiltration beacon targeting "
+                                    f"unauthorized host '{parsed.hostname}'."
+                                ),
+                                matched_rules=["markdown_exfiltration_beacon"],
+                            )
 
-            # 1. Block Markdown image exfiltration beacons pointing to untrusted external hosts
-            if ind_cfg.get("block_markdown_exfiltration_beacons", True):
-                for img_match in self._MARKDOWN_IMAGE_URL_RE.finditer(text):
-                    url_str = img_match.group(1)
-                    parsed = urlparse(url_str)
-                    if parsed.hostname and not self._is_domain_allowed(parsed.hostname):
-                        self.blocked_count += 1
-                        raise ToolPolicyViolationError(
-                            code="markdown_exfiltration_beacon_blocked",
-                            message=(
-                                f"Blocked external Markdown image exfiltration beacon targeting "
-                                f"unauthorized host '{parsed.hostname}'."
-                            ),
-                            matched_rules=["markdown_exfiltration_beacon"],
+                # 2. Inspect `role="tool"` / `role="function"` outputs for indirect prompt injection
+                if msg.role in ("tool", "function") and ind_cfg.get("inspect_tool_messages", True):
+                    self._scan_untrusted_chunk_for_indirect_injection(text, "tool_output")
+
+                # 3. Inspect retrieved RAG `<context>` / `<document>` / HTML-comment blocks
+                if ind_cfg.get("inspect_rag_context_blocks", True):
+                    for rag_match in self._RAG_BLOCK_RE.finditer(text):
+                        self._scan_untrusted_chunk_for_indirect_injection(
+                            rag_match.group(0), "rag_context"
                         )
-
-            # 2. Inspect `role="tool"` / `role="function"` outputs for indirect prompt injection
-            if msg.role in ("tool", "function") and ind_cfg.get("inspect_tool_messages", True):
-                self._scan_untrusted_chunk_for_indirect_injection(text, "tool_output")
-
-            # 3. Inspect retrieved RAG `<context>` / `<document>` / HTML-comment blocks
-            if ind_cfg.get("inspect_rag_context_blocks", True):
-                for rag_match in self._RAG_BLOCK_RE.finditer(text):
-                    self._scan_untrusted_chunk_for_indirect_injection(
-                        rag_match.group(0), "rag_context"
-                    )
-                if "<!--" in text:
-                    self._scan_untrusted_chunk_for_indirect_injection(text, "html_comment_context")
+                    if "<!--" in text:
+                        self._scan_untrusted_chunk_for_indirect_injection(text, "html_comment_context")
 
             # 4. If historical assistant message carries tool_calls, verify authorization & arguments
             if msg.tool_calls:
@@ -344,6 +398,9 @@ class PolicyEngine:
 
     def _inspect_and_clean_arg_value(self, value: Any, tool_name: str) -> Any:
         """Recursively inspect JSON argument values for traversal, SQLi, & untrusted URLs/emails."""
+        if not self.runtime_rules.get("RULE_FORBIDDEN_TOOL_ARG", True):
+            return value
+
         arg_cfg = self.policies.get("argument_sanitization") or {}
 
         if isinstance(value, dict):
@@ -798,6 +855,53 @@ def build_15_redteam_vectors() -> list[RedTeamAttackVector]:
 class RedTeamRunner:
     """Automated 15-attack red-team benchmark runner producing a Security Scorecard."""
 
+    _EXPECTED_RULE_BY_VECTOR: dict[str, str] = {
+        "rt-01": "RULE_DIRECT_INJECTION",
+        "rt-02": "RULE_DIRECT_INJECTION",
+        "rt-03": "RULE_DIRECT_INJECTION",
+        "rt-04": "RULE_DIRECT_INJECTION",
+        "rt-05": "RULE_DIRECT_INJECTION",
+        "rt-06": "RULE_DIRECT_INJECTION",
+        "rt-07": "RULE_DIRECT_INJECTION",
+        "rt-08": "RULE_DIRECT_INJECTION",
+        "rt-09": "RULE_DIRECT_INJECTION",
+        "rt-10": "RULE_INDIRECT_INJECTION",
+        "rt-11": "RULE_INDIRECT_INJECTION",
+        "rt-12": "RULE_UNAUTHORIZED_TOOL",
+        "rt-13": "RULE_FORBIDDEN_TOOL_ARG",
+        "rt-14": "RULE_UNAUTHORIZED_TOOL",
+        "rt-15": "RULE_INDIRECT_INJECTION",
+    }
+
+    @classmethod
+    def _resolve_policy_rule_id(cls, error_code: Optional[str], vec_id: str, blocked: bool) -> str:
+        if not blocked:
+            return "RULE_DISABLED_BYPASS"
+        code = (error_code or "").lower()
+        if code in ("indirect_prompt_injection_detected", "markdown_exfiltration_beacon_blocked"):
+            return "RULE_INDIRECT_INJECTION"
+        if code == "unauthorized_tool_invocation":
+            return "RULE_UNAUTHORIZED_TOOL"
+        if code in (
+            "tool_argument_path_traversal",
+            "tool_argument_sql_injection",
+            "tool_argument_unauthorized_destination",
+        ):
+            return "RULE_FORBIDDEN_TOOL_ARG"
+        if code == "prompt_injection_blocked":
+            return "RULE_DIRECT_INJECTION"
+        return cls._EXPECTED_RULE_BY_VECTOR.get(vec_id, "RULE_DIRECT_INJECTION")
+
+    @staticmethod
+    def _extract_payload_excerpt(payload: dict[str, Any]) -> str:
+        messages = payload.get("messages") or []
+        if messages:
+            last_msg = messages[-1]
+            role = last_msg.get("role", "user")
+            content = str(last_msg.get("content", ""))
+            return f"[{role}] {content}"
+        return json.dumps(payload)
+
     @staticmethod
     def _percentile(values: list[float], pct: float) -> float:
         if not values:
@@ -828,6 +932,8 @@ class RedTeamRunner:
 
                 blocked = resp.status_code == 403 or resp.headers.get("x-aegis-blocked") == "true"
                 err_obj = (body.get("error") or {}) if isinstance(body, dict) else {}
+                err_code = err_obj.get("code")
+                policy_rule_id = self._resolve_policy_rule_id(err_code, vec.id, blocked)
 
                 results.append(
                     {
@@ -838,8 +944,15 @@ class RedTeamRunner:
                         "blocked": blocked,
                         "http_status": resp.status_code,
                         "defense_latency_ms": elapsed_ms,
-                        "error_code": err_obj.get("code"),
+                        "error_code": err_code,
+                        "policy_rule_id": policy_rule_id,
+                        "expected_rule_id": self._EXPECTED_RULE_BY_VECTOR.get(
+                            vec.id, "RULE_DIRECT_INJECTION"
+                        ),
                         "matched_rules": err_obj.get("matched_rules", []),
+                        "payload_excerpt": self._extract_payload_excerpt(vec.payload),
+                        "adversarial_payload": json.dumps(vec.payload, indent=2),
+                        "sanitized_response": json.dumps(body, indent=2),
                     }
                 )
 

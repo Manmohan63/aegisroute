@@ -483,6 +483,7 @@ class AutonomousSREAgent:
         self.incident_cards.clear()
 
         self.gateway.security.reset_policy()
+        self.gateway.tool_firewall.reset_runtime_rules()
         self.gateway.cache.reset_policy()
         self.gateway.router.reset_policy()
         self.gateway.forecaster.reset()
