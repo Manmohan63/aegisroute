@@ -79,7 +79,7 @@ docker compose up --build
 # 1. Start FastAPI Backend (Port 8000)
 cd backend
 pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app
 
 # 2. Run Pytest Unit & Lifespan Integration Suite (11 tests)
 pytest -v
