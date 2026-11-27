@@ -264,7 +264,7 @@ class RunbookExecutor:
             f"`{tenant.tenant_id}`: `{warning.breach_resource}` is projected to exhaust in "
             f"`{warning.predicted_breach_minutes:.1f} minutes` (`{warning.utilization_pct:.1f}%` "
             f"utilized, burn velocity `{warning.blended_tokens_per_min:.1f} tok/min`, "
-            f"$R^2={warning.regression_r2:.2f}$), driven by prompt cluster `\"{cluster}\"`."
+            f"R²={warning.regression_r2:.2f}), driven by prompt cluster `\"{cluster}\"`."
         )
         remediation = (
             f"Extended semantic cache TTL to `7200s`, enabled aggressive paraphrase caching "

@@ -107,7 +107,17 @@ npm run dev
 
 ![AegisRoute Firewall Block & Circuit Breaker Failover](docs/images/firewall-failover.png)
 
-### 3. Four-Stage Pipeline & SRE Control Plane (`docs/images/architecture-diagram.png`)
+### 3. Multi-Tenant MSP Operations & Predictive Capacity Matrix (`docs/images/msp-operations.png`)
+*Showing `finbank-prod`, `medcore-eu`, and `retailflow-in` with live RPS, p95 vs. SLA targets, quota burn bars, OLS + Holt Time-to-Quota-Exhaustion (`~2.9 min`), and zero-touch runbook badges.*
+
+![AegisRoute MSP Operations Matrix](docs/images/msp-operations.png)
+
+### 4. Autonomous Incident Post-Mortem Drawer (`docs/images/msp-postmortem-drawer.png`)
+*Slide-over root-cause correlation, millisecond remediation timeline, SLA downtime prevented (`+49.1 min`), and exportable Markdown post-mortem.*
+
+![AegisRoute Incident Post-Mortem Drawer](docs/images/msp-postmortem-drawer.png)
+
+### 5. Four-Stage Pipeline & SRE Control Plane (`docs/images/architecture-diagram.png`)
 
 ![AegisRoute Pipeline Architecture](docs/images/architecture-diagram.png)
 

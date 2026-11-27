@@ -147,3 +147,92 @@ export interface PlaygroundExecutionResult {
   rawBody: Record<string, unknown>;
   timestamp: string;
 }
+
+export interface MspCapacityForecast {
+  tenant_id: string;
+  sample_count: number;
+  status: "HEALTHY" | "CAPACITY_CRUNCH_WARNING" | "EXHAUSTED";
+  ols_tokens_per_min: number;
+  ewma_tokens_per_min: number;
+  blended_tokens_per_min: number;
+  regression_r2: number;
+  predicted_quota_breach_minutes: number | null;
+  predicted_budget_breach_minutes: number | null;
+  predicted_rpm_breach_minutes: number | null;
+  primary_risk_resource: "token_quota" | "rate_limit_rpm" | "monthly_budget" | null;
+  warning_active: boolean;
+}
+
+export interface MspTenantRemediations {
+  throttled: boolean;
+  backup_route_provisioned: boolean;
+  preferred_backup_model: string | null;
+  cache_ttl_seconds_override: number | null;
+  aggressive_cache_enabled: boolean;
+}
+
+export interface MspTenantItem {
+  tenant_id: string;
+  display_name: string;
+  tier: string;
+  sla_latency_ms: number;
+  p95_latency_ms: number;
+  sla_compliance_pct: number;
+  sla_breaches: number;
+  token_quota: number;
+  tokens_used: number;
+  remaining_tokens: number;
+  quota_utilization_pct: number;
+  monthly_budget_usd: number;
+  monthly_spend_usd: number;
+  budget_utilization_pct: number;
+  allowed_models: string[];
+  rate_limit_rpm: number;
+  current_rpm: number;
+  live_rps: number;
+  total_requests: number;
+  rate_limit_429s: number;
+  remediations: MspTenantRemediations;
+  capacity_forecast: MspCapacityForecast | null;
+}
+
+export interface MspTenantsResponse {
+  total_tenants: number;
+  tenants: MspTenantItem[];
+}
+
+export interface MspCapacityWarning {
+  warning_id: string;
+  event_type: "CAPACITY_CRUNCH_WARNING";
+  timestamp: number;
+  iso_time: string;
+  tenant_id: string;
+  breach_resource: "token_quota" | "rate_limit_rpm" | "monthly_budget";
+  predicted_breach_minutes: number;
+  utilization_pct: number;
+  blended_tokens_per_min: number;
+  regression_r2: number;
+  summary: string;
+}
+
+export interface MspIncidentReport {
+  incident_id: string;
+  timestamp: number;
+  iso_time: string;
+  trigger_type: "LATENCY_SLA_SPIKE" | "RATE_LIMIT_429_BURST" | "CAPACITY_CRUNCH_WARNING";
+  severity: "warning" | "critical";
+  tenant_id: string;
+  dominant_prompt_cluster: string;
+  upstream_provider: string;
+  root_cause_correlation: string;
+  remediation_executed: string;
+  estimated_sla_downtime_prevented_minutes: number;
+  markdown_report: string;
+}
+
+export interface MspIncidentsResponse {
+  total_incidents: number;
+  total_sla_downtime_prevented_minutes: number;
+  active_capacity_warnings: MspCapacityWarning[];
+  incidents: MspIncidentReport[];
+}

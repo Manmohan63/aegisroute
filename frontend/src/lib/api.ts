@@ -1,6 +1,8 @@
 import {
   AgentLogsResponse,
   MetricsResponse,
+  MspIncidentsResponse,
+  MspTenantsResponse,
   PlaygroundExecutionResult,
 } from "@/types/aegis";
 
@@ -36,11 +38,35 @@ export async function fetchAgentLogs(): Promise<AgentLogsResponse> {
   return res.json();
 }
 
+export async function fetchMspTenants(): Promise<MspTenantsResponse> {
+  const res = await fetch(`${API_PREFIX}/api/msp/tenants`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`MSP tenants fetch failed: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchMspIncidents(): Promise<MspIncidentsResponse> {
+  const res = await fetch(`${API_PREFIX}/api/msp/incidents`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`MSP incidents fetch failed: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 export async function sendChatCompletion(
   prompt: string,
   options?: {
     simulateOutage?: string;
+    simulateLatencyMs?: number;
     bypassCache?: boolean;
+    tenantId?: string;
     model?: string;
   }
 ): Promise<PlaygroundExecutionResult> {
@@ -50,8 +76,14 @@ export async function sendChatCompletion(
   if (options?.simulateOutage) {
     headers["X-Simulate-Outage"] = options.simulateOutage;
   }
+  if (options?.simulateLatencyMs !== undefined) {
+    headers["X-Simulate-Latency-Ms"] = String(options.simulateLatencyMs);
+  }
   if (options?.bypassCache) {
     headers["X-Aegis-Bypass-Cache"] = "true";
+  }
+  if (options?.tenantId) {
+    headers["X-Tenant-ID"] = options.tenantId;
   }
 
   const res = await fetch(`${API_PREFIX}/v1/chat/completions`, {
@@ -95,6 +127,50 @@ export async function sendChatCompletion(
     rawBody,
     timestamp: new Date().toLocaleTimeString(),
   };
+}
+
+const FINBANK_SURGE_CONTEXT =
+  "Quarterly Basel-III intraday liquidity stress simulation across FX settlement books, " +
+  "treasury repo collateral haircuts, sovereign yield curve shifts, counterparty credit " +
+  "valuation adjustments, and automated SWIFT ISO-20022 payment rail reconciliation.";
+
+export async function simulateFinbankTrafficSurge(
+  onProgress?: (completed: number, total: number) => void
+): Promise<{ succeeded: number; total: number }> {
+  const total = 8;
+  let succeeded = 0;
+
+  // Also warm peer tenants with 1 lightweight request each so the Health Matrix shows live multi-tenant telemetry
+  await Promise.all([
+    sendChatCompletion("Summarize clinical discharge ICD-10 coding status.", {
+      tenantId: "medcore-eu",
+      bypassCache: true,
+    }),
+    sendChatCompletion("Check order #99201 express courier dispatch ETA.", {
+      tenantId: "retailflow-in",
+      bypassCache: true,
+    }),
+  ]);
+
+  // Fire 8 high-token FinBank risk requests (~260+ tokens each => ~2,200 tokens > 15% of 12,000 quota)
+  // Triggers CapacityForecaster CAPACITY_CRUNCH_WARNING + RunbookExecutor mitigation with 0 user errors!
+  for (let i = 1; i <= total; i++) {
+    const prompt =
+      `Liquidity Stress Batch #${i}: Analyze step by step ${FINBANK_SURGE_CONTEXT} ` +
+      `Compute risk-weighted asset delta for desk ${i} across EUR/USD, USD/JPY, and GBP/USD books.`;
+    const res = await sendChatCompletion(prompt, {
+      tenantId: "finbank-prod",
+      bypassCache: true,
+    });
+    if (res.ok) {
+      succeeded += 1;
+    }
+    if (onProgress) {
+      onProgress(i, total);
+    }
+  }
+
+  return { succeeded, total };
 }
 
 export async function toggleProviderChaos(params: {

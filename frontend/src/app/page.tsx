@@ -2,7 +2,9 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  Building2,
   CheckCircle2,
+  LayoutDashboard,
   RotateCcw,
   Shield,
   WifiOff,
@@ -10,36 +12,53 @@ import {
 import {
   fetchAgentLogs,
   fetchGatewayMetrics,
+  fetchMspIncidents,
+  fetchMspTenants,
   GATEWAY_TARGET_URL,
   resetDemoState,
 } from "@/lib/api";
-import { AgentLogsResponse, MetricsResponse } from "@/types/aegis";
+import {
+  AgentLogsResponse,
+  MetricsResponse,
+  MspIncidentsResponse,
+  MspTenantsResponse,
+} from "@/types/aegis";
 import { KpiStrip } from "@/components/KpiStrip";
 import { DemoPlayground } from "@/components/DemoPlayground";
 import { LatencyCostChart } from "@/components/LatencyCostChart";
 import { ActivityAndInspector } from "@/components/ActivityAndInspector";
+import { MspOperationsView } from "@/components/MspOperationsView";
+
+type ActiveTab = "gateway" | "msp";
 
 export default function AegisRouteDashboardPage() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>("gateway");
   const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
   const [agentLogs, setAgentLogs] = useState<AgentLogsResponse | null>(null);
+  const [mspTenants, setMspTenants] = useState<MspTenantsResponse | null>(null);
+  const [mspIncidents, setMspIncidents] = useState<MspIncidentsResponse | null>(null);
   const [connected, setConnected] = useState<boolean>(true);
   const [resetting, setResetting] = useState<boolean>(false);
 
   const syncTelemetry = useCallback(async () => {
     try {
-      const [metricsData, agentData] = await Promise.all([
+      const [metricsData, agentData, tenantsData, incidentsData] = await Promise.all([
         fetchGatewayMetrics(),
         fetchAgentLogs(),
+        fetchMspTenants(),
+        fetchMspIncidents(),
       ]);
       setMetrics(metricsData);
       setAgentLogs(agentData);
+      setMspTenants(tenantsData);
+      setMspIncidents(incidentsData);
       setConnected(true);
     } catch {
       setConnected(false);
     }
   }, []);
 
-  // Poll live telemetry every 2,000ms
+  // Poll live telemetry every 2,000ms across Gateway & MSP Control Plane
   useEffect(() => {
     syncTelemetry();
     const timer = setInterval(syncTelemetry, 2000);
@@ -58,37 +77,78 @@ export default function AegisRouteDashboardPage() {
 
   const policies = agentLogs?.active_policies ?? metrics?.active_agent_policies;
   const groqChaosActive = Boolean(metrics?.chaos_state?.groq?.enabled);
+  const mspIncidentCount = mspIncidents?.total_incidents ?? 0;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#080a0d] text-slate-100">
-      {/* Compact Command-Center Top Bar */}
+      {/* Compact Command-Center Top Bar with View Switcher */}
       <header className="border-b border-white/[0.07] bg-[#0b0e14]/90 backdrop-blur sticky top-0 z-30">
         <div className="max-w-[1600px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="h-8 w-8 rounded-lg bg-emerald-500/15 border border-emerald-500/25 flex items-center justify-center text-emerald-400 shrink-0">
-              <Shield className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2.5">
-                <h1 className="text-sm sm:text-base font-semibold tracking-tight text-slate-50 truncate">
-                  AegisRoute
-                </h1>
-                <span className="hidden md:inline-block text-[11px] font-mono text-slate-400 border-l border-white/[0.1] pl-2.5">
-                  AI Gateway & Autonomous Security Firewall
-                </span>
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="h-8 w-8 rounded-lg bg-emerald-500/15 border border-emerald-500/25 flex items-center justify-center text-emerald-400 shrink-0">
+                <Shield className="h-4 w-4" />
               </div>
+              <h1 className="text-sm sm:text-base font-semibold tracking-tight text-slate-50 truncate">
+                AegisRoute
+              </h1>
             </div>
+
+            {/* Segmented Tab Switcher: Gateway Command Center vs MSP Operations */}
+            <nav
+              aria-label="Primary Control Plane Views"
+              className="flex items-center p-1 rounded-lg bg-[#07090d] border border-white/[0.07]"
+            >
+              <button
+                id="tab-gateway-command"
+                type="button"
+                onClick={() => setActiveTab("gateway")}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                  activeTab === "gateway"
+                    ? "bg-slate-100 text-slate-950 font-semibold"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <LayoutDashboard className="h-3.5 w-3.5" />
+                <span>Gateway Command Center</span>
+              </button>
+
+              <button
+                id="tab-msp-operations"
+                type="button"
+                onClick={() => setActiveTab("msp")}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                  activeTab === "msp"
+                    ? "bg-slate-100 text-slate-950 font-semibold"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Building2 className="h-3.5 w-3.5" />
+                <span>MSP Operations</span>
+                {mspIncidentCount > 0 && (
+                  <span
+                    className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full tabular-metric ${
+                      activeTab === "msp"
+                        ? "bg-amber-500 text-slate-950 font-bold"
+                        : "bg-amber-500/20 text-amber-300"
+                    }`}
+                  >
+                    {mspIncidentCount}
+                  </span>
+                )}
+              </button>
+            </nav>
           </div>
 
           {/* Right Status & Demo Reset Controls */}
           <div className="flex items-center gap-2.5 shrink-0">
             {policies?.high_alert_mode && (
-              <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">
+              <span className="hidden lg:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">
                 HIGH ALERT (0.55)
               </span>
             )}
             {policies?.aggressive_caching_mode && (
-              <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              <span className="hidden lg:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 AGGRESSIVE CACHE (0.89)
               </span>
             )}
@@ -100,7 +160,7 @@ export default function AegisRouteDashboardPage() {
               {connected ? (
                 <>
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                  <span className="text-slate-300 hidden sm:inline">{GATEWAY_TARGET_URL}</span>
+                  <span className="text-slate-300 hidden md:inline">{GATEWAY_TARGET_URL}</span>
                   <span className="text-emerald-400">• 2s LIVE</span>
                 </>
               ) : (
@@ -117,7 +177,7 @@ export default function AegisRouteDashboardPage() {
               disabled={resetting}
               onClick={handleResetDemo}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#121822] hover:bg-[#19212f] border border-white/[0.09] text-xs font-medium text-slate-200 transition-colors disabled:opacity-50"
-              title="Reset autonomous SRE triggers, circuit breakers, cache, and metrics before a demo"
+              title="Reset autonomous SRE triggers, MSP tenant ledgers, circuit breakers, and metrics before a demo"
             >
               <RotateCcw className={`h-3.5 w-3.5 ${resetting ? "animate-spin" : ""}`} />
               <span className="hidden sm:inline">Reset Demo</span>
@@ -126,31 +186,35 @@ export default function AegisRouteDashboardPage() {
         </div>
       </header>
 
-      {/* Single-Screen Command Center Body */}
+      {/* Active View Content */}
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 py-4 flex flex-col gap-3.5">
-        {/* Section 1: Top KPI Strip (4 Live Cards) */}
-        <KpiStrip metrics={metrics} agentLogs={agentLogs} />
-
-        {/* Sections 2, 3, 4: Interactive Playground + Chart + Autonomous Feed & Request Inspector */}
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 flex-1">
-          {/* Left Panel (4 cols): Live Stage Demo Playground */}
-          <div className="xl:col-span-4 flex flex-col">
-            <DemoPlayground
-              groqChaosActive={groqChaosActive}
-              onActionComplete={syncTelemetry}
-            />
-          </div>
-
-          {/* Center/Right Panels (8 cols): Latency/Cost Chart + Agent Feed & Request Inspector */}
-          <div className="xl:col-span-8 flex flex-col gap-3.5">
-            <LatencyCostChart timeSeries={metrics?.time_series ?? []} />
-            <ActivityAndInspector
-              agentLogs={agentLogs}
-              gatewayActions={metrics?.autonomous_agent_actions ?? []}
-              timeSeries={metrics?.time_series ?? []}
-            />
-          </div>
-        </div>
+        {activeTab === "gateway" ? (
+          <>
+            <KpiStrip metrics={metrics} agentLogs={agentLogs} />
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 flex-1">
+              <div className="xl:col-span-4 flex flex-col">
+                <DemoPlayground
+                  groqChaosActive={groqChaosActive}
+                  onActionComplete={syncTelemetry}
+                />
+              </div>
+              <div className="xl:col-span-8 flex flex-col gap-3.5">
+                <LatencyCostChart timeSeries={metrics?.time_series ?? []} />
+                <ActivityAndInspector
+                  agentLogs={agentLogs}
+                  gatewayActions={metrics?.autonomous_agent_actions ?? []}
+                  timeSeries={metrics?.time_series ?? []}
+                />
+              </div>
+            </div>
+          </>
+        ) : (
+          <MspOperationsView
+            tenantsData={mspTenants}
+            incidentsData={mspIncidents}
+            onRefresh={syncTelemetry}
+          />
+        )}
       </main>
     </div>
   );

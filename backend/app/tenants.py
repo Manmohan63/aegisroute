@@ -106,6 +106,20 @@ class TenantConfig:
             self.request_timestamps.popleft()
         return len(self.request_timestamps)
 
+    def live_rps(self, now: Optional[float] = None) -> float:
+        ts_now = now if now is not None else time.time()
+        recent_10s = sum(1 for ts in self.request_timestamps if ts >= ts_now - 10.0)
+        if recent_10s > 0:
+            return round(recent_10s / 10.0, 2)
+        return round(self.current_rpm(now=ts_now) / 60.0, 2)
+
+    def p95_latency_ms(self) -> float:
+        lats = sorted(pt.latency_ms for pt in list(self.telemetry)[-50:])
+        if not lats:
+            return 0.0
+        idx = min(len(lats) - 1, max(0, int((0.95 * len(lats)) + 0.9999) - 1))
+        return round(lats[idx], 2)
+
     def to_dict(self, forecast: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         active_rpm_cap = (
             self.effective_rate_limit_rpm
@@ -117,6 +131,7 @@ class TenantConfig:
             "display_name": self.display_name,
             "tier": self.tier,
             "sla_latency_ms": self.sla_latency_ms,
+            "p95_latency_ms": self.p95_latency_ms(),
             "sla_compliance_pct": self.sla_compliance_pct,
             "sla_breaches": self.sla_breaches,
             "token_quota": self.token_quota,
@@ -129,6 +144,7 @@ class TenantConfig:
             "allowed_models": list(self.allowed_models),
             "rate_limit_rpm": active_rpm_cap,
             "current_rpm": self.current_rpm(),
+            "live_rps": self.live_rps(),
             "total_requests": self.total_requests,
             "rate_limit_429s": self.rate_limit_429s,
             "remediations": {
@@ -186,7 +202,7 @@ class TenantManager:
                 tenant_id="finbank-prod",
                 display_name="FinBank Global Core Banking (Prod)",
                 tier="enterprise-platinum",
-                token_quota=250_000,
+                token_quota=12_000,
                 sla_latency_ms=500.0,
                 allowed_models=list(self.ALL_MODELS),
                 monthly_budget_usd=500.0,
@@ -196,7 +212,7 @@ class TenantManager:
                 tenant_id="medcore-eu",
                 display_name="MedCore Clinical Diagnostics EU",
                 tier="enterprise-hipaa-gdpr",
-                token_quota=150_000,
+                token_quota=15_000,
                 sla_latency_ms=1200.0,
                 allowed_models=list(self.ALL_MODELS),
                 monthly_budget_usd=300.0,
@@ -206,7 +222,7 @@ class TenantManager:
                 tenant_id="retailflow-in",
                 display_name="RetailFlow Commerce Assistant (IN)",
                 tier="growth-managed",
-                token_quota=80_000,
+                token_quota=10_000,
                 sla_latency_ms=2000.0,
                 allowed_models=[
                     "groq/llama-3.1-8b-instant",
