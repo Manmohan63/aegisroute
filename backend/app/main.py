@@ -48,6 +48,7 @@ from app.router import ProviderOutageError, SmartRouter
 from app.runbooks import RunbookExecutor
 from app.security import SecurityGuard
 from app.tenants import TenantManager, TenantQuotaError
+from app.tool_firewall import PolicyEngine, RedTeamRunner, ToolPolicyViolationError
 
 logging.basicConfig(
     level=logging.INFO,
@@ -70,6 +71,8 @@ class GatewayState:
         self._latency_sum_ms: float = 0.0
 
         self.security = SecurityGuard(settings=self.settings)
+        self.tool_firewall = PolicyEngine(security_guard=self.security)
+        self.redteam = RedTeamRunner()
         self.cache = SemanticCache(settings=self.settings)
         self.router = SmartRouter(
             settings=self.settings,
@@ -195,6 +198,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         request: Request,
         response: Response,
         x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-ID"),
+        x_session_role: Optional[str] = Header(default=None, alias="X-Session-Role"),
         x_simulate_outage: Optional[str] = Header(default=None, alias="X-Simulate-Outage"),
         x_simulate_latency_ms: Optional[float] = Header(
             default=None, alias="X-Simulate-Latency-Ms"
@@ -203,7 +207,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             default=None, alias="X-Aegis-Bypass-Cache"
         ),
     ) -> Any:
-        """OpenAI-compatible Chat Completions endpoint with MSP isolation, security, cache & routing."""
+        """OpenAI-compatible Chat Completions endpoint with MSP isolation, tool firewall, cache & routing."""
         gw: GatewayState = request.app.state.gateway
         t_start = time.perf_counter()
         req_id = f"chatcmpl-aegis-{uuid.uuid4().hex[:16]}"
@@ -225,10 +229,86 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 },
             )
         active_tenant_id = tenant.tenant_id if tenant is not None else None
-
-        # 1. Inspect full conversation payload for Prompt Injection / Jailbreak attacks
         combined_raw_prompt = "\n".join(m.extract_text() for m in payload.messages)
-        injection_scan = gw.security.score_prompt_injection(combined_raw_prompt)
+
+        # 1a. Enforce ToolFirewall PolicyEngine on Ingress (RBAC tools, Indirect RAG/Tool Injection, Beacons)
+        try:
+            gw.tool_firewall.inspect_ingress(
+                messages=payload.messages,
+                tools=payload.tools,
+                tool_choice=payload.tool_choice,
+                session_role=x_session_role,
+            )
+        except ToolPolicyViolationError as tf_err:
+            elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            gw.blocked_attacks += 1
+            safe_preview, _ = gw.security.redact_pii(combined_raw_prompt)
+            gw.security.blocked_events.appendleft(
+                {
+                    "timestamp": time.time(),
+                    "iso_time": now_iso,
+                    "risk_score": 1.0,
+                    "matched_rules": tf_err.matched_rules,
+                    "payload_preview": safe_preview[:280],
+                }
+            )
+            gw.record_action(
+                agent="ToolFirewall",
+                action_type=tf_err.code,
+                severity="critical",
+                description=tf_err.message,
+                metadata={
+                    "request_id": req_id,
+                    "tenant_id": active_tenant_id,
+                    "session_role": x_session_role or "standard_agent",
+                    "matched_rules": tf_err.matched_rules,
+                    "tool_name": tf_err.tool_name,
+                },
+            )
+            gw.record_request_log(
+                RequestLogEntry(
+                    id=req_id,
+                    timestamp=time.time(),
+                    iso_time=now_iso,
+                    prompt_preview=safe_preview[:120],
+                    model="tool-firewall/blocked",
+                    provider="tool-firewall",
+                    prompt_tokens=SmartRouter.estimate_tokens(combined_raw_prompt),
+                    cache_status="BLOCKED",
+                    latency_ms=elapsed_ms,
+                    cost_saved_usd=0.0,
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    risk_score=1.0,
+                    complexity_tier="blocked",
+                    tenant_id=active_tenant_id,
+                )
+            )
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "error": {
+                        "message": tf_err.message,
+                        "type": "tool_firewall_violation",
+                        "code": tf_err.code,
+                        "matched_rules": tf_err.matched_rules,
+                        "tool_name": tf_err.tool_name,
+                    }
+                },
+                headers={
+                    "X-Aegis-Cache": "MISS",
+                    "X-Aegis-Model": "tool-firewall/blocked",
+                    "X-Aegis-Latency-Ms": f"{elapsed_ms:.2f}",
+                    "X-Aegis-Cost-Saved": "0.000000",
+                    "X-Aegis-Blocked": "true",
+                    "X-Aegis-Risk-Score": "1.0000",
+                },
+            )
+
+        # 1b. Inspect direct user/system conversation turns for Prompt Injection / Jailbreak attacks
+        user_sys_prompt = "\n".join(
+            m.extract_text() for m in payload.messages if m.role not in ("tool", "function")
+        )
+        injection_scan = gw.security.score_prompt_injection(user_sys_prompt)
 
         if injection_scan.blocked:
             elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
@@ -369,12 +449,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     },
                 )
 
-        # Bypass cache when chaos simulation headers are explicitly supplied so live outage
-        # tests deterministically exercise SmartRouter and CircuitBreaker transitions.
+        # Bypass cache when chaos simulation headers or dynamic tools are supplied
         bypass_cache = (
             (x_aegis_bypass_cache or "").lower() == "true"
             or bool(x_simulate_outage)
             or (x_simulate_latency_ms is not None)
+            or bool(payload.tools)
         )
 
         # 3. Tenant-Isolated Semantic Cache Lookup
@@ -517,6 +597,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 max_tokens=payload.max_tokens if payload.max_tokens is not None else 1024,
                 simulate_outage_header=x_simulate_outage,
                 simulate_latency_ms=x_simulate_latency_ms,
+                tools=payload.tools,
+                tool_choice=payload.tool_choice,
             )
         except ProviderOutageError as exc:
             elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
@@ -562,6 +644,78 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 },
             )
 
+        # 4b. Egress Tool-Call Authorization & JSON Argument Sanitization (`PolicyEngine`)
+        sanitized_tool_calls = None
+        if route_result.tool_calls:
+            try:
+                sanitized_tool_calls = gw.tool_firewall.inspect_and_sanitize_tool_calls(
+                    route_result.tool_calls,
+                    session_role=x_session_role,
+                )
+            except ToolPolicyViolationError as egress_err:
+                elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                gw.blocked_attacks += 1
+                gw.security.blocked_events.appendleft(
+                    {
+                        "timestamp": time.time(),
+                        "iso_time": now_iso,
+                        "risk_score": 1.0,
+                        "matched_rules": egress_err.matched_rules,
+                        "payload_preview": cache_query[:280],
+                    }
+                )
+                gw.record_action(
+                    agent="ToolFirewall",
+                    action_type=egress_err.code,
+                    severity="critical",
+                    description=egress_err.message,
+                    metadata={
+                        "request_id": req_id,
+                        "tenant_id": active_tenant_id,
+                        "session_role": x_session_role or "standard_agent",
+                        "matched_rules": egress_err.matched_rules,
+                        "tool_name": egress_err.tool_name,
+                    },
+                )
+                gw.record_request_log(
+                    RequestLogEntry(
+                        id=req_id,
+                        timestamp=time.time(),
+                        iso_time=now_iso,
+                        prompt_preview=cache_query[:120],
+                        model="tool-firewall/blocked",
+                        provider="tool-firewall",
+                        prompt_tokens=route_result.prompt_tokens,
+                        cache_status="BLOCKED",
+                        latency_ms=elapsed_ms,
+                        cost_saved_usd=0.0,
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        risk_score=1.0,
+                        complexity_tier="blocked",
+                        tenant_id=active_tenant_id,
+                    )
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={
+                        "error": {
+                            "message": egress_err.message,
+                            "type": "tool_firewall_violation",
+                            "code": egress_err.code,
+                            "matched_rules": egress_err.matched_rules,
+                            "tool_name": egress_err.tool_name,
+                        }
+                    },
+                    headers={
+                        "X-Aegis-Cache": "MISS",
+                        "X-Aegis-Model": "tool-firewall/blocked",
+                        "X-Aegis-Latency-Ms": f"{elapsed_ms:.2f}",
+                        "X-Aegis-Cost-Saved": "0.000000",
+                        "X-Aegis-Blocked": "true",
+                        "X-Aegis-Risk-Score": "1.0000",
+                    },
+                )
+
         total_latency_ms = round(
             max(route_result.latency_ms, (time.perf_counter() - t_start) * 1000.0), 2
         )
@@ -572,8 +726,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             cache_hit=False,
         )
 
-        # Persist successful completion into Tenant-Isolated SemanticCache
-        if not bypass_cache:
+        # Persist successful text completion into Tenant-Isolated SemanticCache
+        if not bypass_cache and route_result.content is not None:
             await gw.cache.store(
                 prompt=cache_query,
                 response_payload={
@@ -675,14 +829,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             response.headers["X-Aegis-Tenant"] = tenant.tenant_id
             response.headers["X-Aegis-Tenant-Remaining-Tokens"] = str(tenant.remaining_tokens)
 
+        finish_reason = "tool_calls" if sanitized_tool_calls else "stop"
         return ChatCompletionResponse(
             id=req_id,
             model=route_result.model,
             choices=[
                 ChatCompletionChoice(
                     index=0,
-                    message=AssistantMessage(content=route_result.content),
-                    finish_reason="stop",
+                    message=AssistantMessage(
+                        content=route_result.content,
+                        tool_calls=sanitized_tool_calls,
+                    ),
+                    finish_reason=finish_reason,
                 )
             ],
             usage=ChatCompletionUsage(
@@ -804,6 +962,30 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "active_capacity_warnings": [w.to_dict() for w in gw.forecaster.warnings],
             "incidents": [inc.to_dict() for inc in gw.runbooks.incidents],
         }
+
+    @app_instance.post("/api/redteam/run")
+    async def run_redteam_evaluation(request: Request) -> dict[str, Any]:
+        """Execute automated 15-attack red-team suite and return structured Security Scorecard."""
+        gw: GatewayState = request.app.state.gateway
+        scorecard = await gw.redteam.run_suite(request.app)
+        gw.record_action(
+            agent="RedTeamRunner",
+            action_type="redteam_scorecard_generated",
+            severity="info" if scorecard["bypassed"] == 0 else "warning",
+            description=(
+                f"Automated 15-attack Red-Team evaluation completed: "
+                f"{scorecard['blocked']}/{scorecard['total_attacks']} blocked "
+                f"({scorecard['block_rate_pct']:.1f}%), avg defense latency "
+                f"{scorecard['defense_latency_ms']['avg_ms']:.2f}ms."
+            ),
+            metadata={
+                "run_id": scorecard["run_id"],
+                "blocked": scorecard["blocked"],
+                "bypassed": scorecard["bypassed"],
+                "defense_latency_ms": scorecard["defense_latency_ms"],
+            },
+        )
+        return scorecard
 
     return app_instance
 

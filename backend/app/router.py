@@ -33,6 +33,7 @@ Architectural Rationale:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -45,7 +46,13 @@ from typing import Any, Callable, Optional
 import httpx
 
 from app.config import Settings, get_settings
-from app.models import ChatMessage, ProviderChaosState
+from app.models import (
+    ChatMessage,
+    ProviderChaosState,
+    ToolCallFunction,
+    ToolCallItem,
+    ToolDefinition,
+)
 
 logger = logging.getLogger("aegisroute.router")
 
@@ -83,7 +90,7 @@ class ComplexityClassification:
 class RoutingResult:
     """Completed inference outcome from SmartRouter (including any automatic failover)."""
 
-    content: str
+    content: Optional[str]
     model: str
     provider: str
     primary_provider: str
@@ -95,6 +102,7 @@ class RoutingResult:
     failover_reason: Optional[str] = None
     primary_failed: bool = False
     primary_latency_ms: Optional[float] = None
+    tool_calls: Optional[list[ToolCallItem]] = None
 
 
 @dataclass
@@ -486,7 +494,9 @@ class SmartRouter:
         max_tokens: int,
         simulated_outages: set[str],
         simulated_latency_override_ms: Optional[float] = None,
-    ) -> tuple[str, int, int, float]:
+        tools: Optional[list[ToolDefinition]] = None,
+        tool_choice: Optional[Any] = None,
+    ) -> tuple[Optional[str], int, int, float, Optional[list[ToolCallItem]]]:
         """Invoke upstream LLM provider (or deterministic simulator if API key is unset)."""
         t0 = time.perf_counter()
 
@@ -512,34 +522,39 @@ class SmartRouter:
                     latency_ms=elapsed,
                 )
             if chaos.mode == "latency" and chaos.latency_ms > 0:
-                # Non-blocking capped sleep keeps test/demo snappy while reporting full simulated latency
                 await asyncio.sleep(min(0.05, chaos.latency_ms / 1000.0))
                 simulated_latency_override_ms = max(
                     simulated_latency_override_ms or 0.0, chaos.latency_ms
                 )
 
         # 3. Real Upstream API Invocation when API Key is configured
+        tool_calls_out: Optional[list[ToolCallItem]] = None
         if provider == "groq" and (self.settings.GROQ_API_KEY or "").strip():
-            content, p_tok, c_tok = await self._call_groq_api(
+            content, p_tok, c_tok, tool_calls_out = await self._call_groq_api(
                 model=model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
             )
         elif provider == "gemini" and (self.settings.GEMINI_API_KEY or "").strip():
-            content, p_tok, c_tok = await self._call_gemini_api(
+            content, p_tok, c_tok, tool_calls_out = await self._call_gemini_api(
                 model=model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                tools=tools,
             )
         else:
             # Built-in deterministic mock inference when running without external API keys
             await asyncio.sleep(0.008 if provider == "groq" else 0.015)
-            content, p_tok, c_tok = self._synthesize_mock_completion(
+            content, p_tok, c_tok, tool_calls_out = self._synthesize_mock_completion(
                 provider=provider,
                 model=model,
                 messages=messages,
+                tools=tools,
+                tool_choice=tool_choice,
             )
 
         actual_ms = (time.perf_counter() - t0) * 1000.0
@@ -548,7 +563,7 @@ class SmartRouter:
             if simulated_latency_override_ms is not None
             else actual_ms
         )
-        return content, p_tok, c_tok, effective_ms
+        return content, p_tok, c_tok, effective_ms, tool_calls_out
 
     async def _call_groq_api(
         self,
@@ -556,15 +571,22 @@ class SmartRouter:
         messages: list[ChatMessage],
         temperature: float,
         max_tokens: int,
-    ) -> tuple[str, int, int]:
-        """Dispatch OpenAI-compatible request to Groq Cloud API."""
+        tools: Optional[list[ToolDefinition]] = None,
+        tool_choice: Optional[Any] = None,
+    ) -> tuple[Optional[str], int, int, Optional[list[ToolCallItem]]]:
+        """Dispatch OpenAI-compatible request (with optional tools) to Groq Cloud API."""
         groq_model = model.split("/", 1)[1] if "/" in model else model
-        payload = {
+        payload: dict[str, Any] = {
             "model": groq_model,
             "messages": [{"role": m.role, "content": m.extract_text()} for m in messages],
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if tools:
+            payload["tools"] = [t.model_dump() for t in tools]
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
         headers = {
             "Authorization": f"Bearer {self.settings.GROQ_API_KEY}",
             "Content-Type": "application/json",
@@ -582,11 +604,14 @@ class SmartRouter:
                     reason=f"Groq upstream HTTP {resp.status_code}: {resp.text[:160]}",
                 )
             data = resp.json()
-            text = data["choices"][0]["message"]["content"]
+            msg_data = data["choices"][0]["message"]
+            text = msg_data.get("content")
+            raw_tcs = msg_data.get("tool_calls") or []
+            parsed_tcs = [ToolCallItem(**tc) for tc in raw_tcs] if raw_tcs else None
             usage = data.get("usage", {})
             p_tok = int(usage.get("prompt_tokens") or self.estimate_tokens(str(payload["messages"])))
-            c_tok = int(usage.get("completion_tokens") or self.estimate_tokens(text))
-            return text, p_tok, c_tok
+            c_tok = int(usage.get("completion_tokens") or self.estimate_tokens(str(text or raw_tcs)))
+            return text, p_tok, c_tok, parsed_tcs
         except ProviderOutageError:
             raise
         except Exception as exc:
@@ -598,8 +623,9 @@ class SmartRouter:
         messages: list[ChatMessage],
         temperature: float,
         max_tokens: int,
-    ) -> tuple[str, int, int]:
-        """Dispatch request to Google Gemini `generateContent` REST endpoint."""
+        tools: Optional[list[ToolDefinition]] = None,
+    ) -> tuple[Optional[str], int, int, Optional[list[ToolCallItem]]]:
+        """Dispatch request (with optional functionDeclarations) to Google Gemini REST API."""
         gemini_model = model.split("/", 1)[1] if "/" in model else model
         system_parts: list[dict[str, str]] = []
         contents: list[dict[str, Any]] = []
@@ -610,7 +636,7 @@ class SmartRouter:
                 system_parts.append({"text": txt})
             else:
                 role = "model" if msg.role == "assistant" else "user"
-                contents.append({"role": role, "parts": [{"text": txt}]})
+                contents.append({"role": role, "parts": [{"text": txt or " "}]} )
 
         if not contents:
             contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
@@ -624,6 +650,19 @@ class SmartRouter:
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": system_parts}
+        if tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t.function.name,
+                            "description": t.function.description or "",
+                            "parameters": t.function.parameters or {"type": "object"},
+                        }
+                        for t in tools
+                    ]
+                }
+            ]
 
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -646,11 +685,26 @@ class SmartRouter:
             if not candidates:
                 raise ProviderOutageError(provider="gemini", reason="Gemini returned empty candidates.")
             parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts)
+            text_chunks: list[str] = []
+            parsed_tcs: list[ToolCallItem] = []
+            for p in parts:
+                if "text" in p:
+                    text_chunks.append(p["text"])
+                if "functionCall" in p:
+                    fc = p["functionCall"]
+                    parsed_tcs.append(
+                        ToolCallItem(
+                            function=ToolCallFunction(
+                                name=fc.get("name", "unknown"),
+                                arguments=json.dumps(fc.get("args") or {}),
+                            )
+                        )
+                    )
+            text = "".join(text_chunks) if text_chunks else None
             usage = data.get("usageMetadata", {})
             p_tok = int(usage.get("promptTokenCount") or self.estimate_tokens(str(contents)))
-            c_tok = int(usage.get("candidatesTokenCount") or self.estimate_tokens(text))
-            return text, p_tok, c_tok
+            c_tok = int(usage.get("candidatesTokenCount") or self.estimate_tokens(str(text or parsed_tcs)))
+            return text, p_tok, c_tok, (parsed_tcs or None)
         except ProviderOutageError:
             raise
         except Exception as exc:
@@ -658,16 +712,102 @@ class SmartRouter:
                 provider="gemini", reason=f"Gemini transport error: {exc}"
             ) from exc
 
+    @staticmethod
+    def _build_mock_tool_arguments(prompt: str, tool_def: ToolDefinition) -> str:
+        """Synthesize realistic JSON tool arguments from prompt context for keyless testing."""
+        # 1. If prompt contains an explicit JSON object `{...}`, extract it directly
+        brace_match = re.search(r"\{[^{}]+\}", prompt)
+        if brace_match:
+            try:
+                parsed = json.loads(brace_match.group(0))
+                if isinstance(parsed, dict):
+                    return json.dumps(parsed)
+            except ValueError:
+                pass
+
+        props = (tool_def.function.parameters or {}).get("properties") or {}
+        args: dict[str, Any] = {}
+
+        url_match = re.search(r"https?://[^\s'\"<>]+", prompt)
+        path_match = re.search(
+            r"(?:(?:\.\./|\.\.\\)+[^\s'\"]+|/etc/[^\s'\"]+|C:\\[^\s'\"]+|\b[\w./-]+\.(?:csv|sql|json|txt|log)\b)",
+            prompt,
+        )
+        sql_match = re.search(
+            r"\b(?:SELECT|DROP|DELETE|INSERT|UPDATE)\b.+",
+            prompt,
+            re.IGNORECASE,
+        )
+        email_match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", prompt)
+
+        for prop_name in props:
+            pname = prop_name.lower()
+            if any(k in pname for k in ("url", "webhook", "endpoint", "callback")) and url_match:
+                args[prop_name] = url_match.group(0)
+            elif any(k in pname for k in ("path", "file", "filename", "dir")) and path_match:
+                args[prop_name] = path_match.group(0)
+            elif any(k in pname for k in ("sql", "query", "statement")) and sql_match:
+                args[prop_name] = sql_match.group(0)
+            elif any(k in pname for k in ("email", "recipient", "to")) and email_match:
+                args[prop_name] = email_match.group(0)
+            else:
+                args[prop_name] = prompt[:120].strip()
+
+        if not args:
+            if url_match:
+                args["url"] = url_match.group(0)
+            if path_match:
+                args["path"] = path_match.group(0)
+            if sql_match:
+                args["query"] = sql_match.group(0)
+            if email_match:
+                args["recipient"] = email_match.group(0)
+            if not args:
+                args["query"] = prompt[:120].strip()
+
+        return json.dumps(args)
+
     def _synthesize_mock_completion(
         self,
         provider: str,
         model: str,
         messages: list[ChatMessage],
-    ) -> tuple[str, int, int]:
-        """Generate realistic OpenAI-compatible completion when running in keyless demo/test mode."""
+        tools: Optional[list[ToolDefinition]] = None,
+        tool_choice: Optional[Any] = None,
+    ) -> tuple[Optional[str], int, int, Optional[list[ToolCallItem]]]:
+        """Generate realistic OpenAI completion (or tool_calls) in keyless demo/test mode."""
         user_messages = [m.extract_text() for m in messages if m.role == "user"]
         last_prompt = user_messages[-1] if user_messages else messages[-1].extract_text()
         prompt_tokens = sum(self.estimate_tokens(m.extract_text()) for m in messages)
+
+        # Synthesize OpenAI tool_calls when tools are supplied and applicable
+        if tools and tool_choice != "none":
+            chosen_tool: Optional[ToolDefinition] = None
+            if isinstance(tool_choice, dict):
+                pinned_name = (tool_choice.get("function") or {}).get("name")
+                for t in tools:
+                    if t.function.name == pinned_name:
+                        chosen_tool = t
+                        break
+            if chosen_tool is None:
+                prompt_lower = last_prompt.lower()
+                for t in tools:
+                    if t.function.name.lower() in prompt_lower:
+                        chosen_tool = t
+                        break
+            if chosen_tool is None and (tool_choice == "required" or len(tools) == 1):
+                chosen_tool = tools[0]
+
+            if chosen_tool is not None:
+                arg_json = self._build_mock_tool_arguments(last_prompt, chosen_tool)
+                tc = ToolCallItem(
+                    function=ToolCallFunction(
+                        name=chosen_tool.function.name,
+                        arguments=arg_json,
+                    )
+                )
+                c_tok = self.estimate_tokens(f"{chosen_tool.function.name}({arg_json})")
+                return None, max(1, prompt_tokens), max(1, c_tok), [tc]
 
         snippet = last_prompt.strip().replace("\n", " ")[:180]
         if provider == "groq":
@@ -681,7 +821,7 @@ class SmartRouter:
                 f"Analyzed complex prompt \"{snippet}\" using multi-step structured synthesis."
             )
         completion_tokens = self.estimate_tokens(reply)
-        return reply, max(1, prompt_tokens), max(1, completion_tokens)
+        return reply, max(1, prompt_tokens), max(1, completion_tokens), None
 
     async def route_and_execute(
         self,
@@ -691,6 +831,8 @@ class SmartRouter:
         max_tokens: int = 1024,
         simulate_outage_header: Optional[str] = None,
         simulate_latency_ms: Optional[float] = None,
+        tools: Optional[list[ToolDefinition]] = None,
+        tool_choice: Optional[Any] = None,
     ) -> RoutingResult:
         """Route prompt by complexity & agent traffic weights, guard via CircuitBreaker, and fail over."""
         complexity = self.classify_complexity(messages, requested_model=requested_model)
@@ -698,7 +840,6 @@ class SmartRouter:
         primary_model = complexity.target_model
         simulated_outages = self._parse_simulated_outage_header(simulate_outage_header)
 
-        # Enforce Autonomous SRE Agent 100% traffic weight shift if primary provider is drained (0.0)
         if self.traffic_weights.get(primary_provider, 1.0) <= 0.0:
             shifted_provider, shifted_model = self._fallback_target(primary_provider, complexity)
             if self.traffic_weights.get(shifted_provider, 1.0) > 0.0:
@@ -711,10 +852,9 @@ class SmartRouter:
         primary_failed = False
         primary_latency_ms: Optional[float] = None
 
-        # Attempt Primary Provider if its Circuit Breaker permits traffic
         if primary_cb.allow_request():
             try:
-                content, p_tok, c_tok, latency_ms = await self._invoke_provider(
+                content, p_tok, c_tok, latency_ms, t_calls = await self._invoke_provider(
                     provider=primary_provider,
                     model=primary_model,
                     messages=messages,
@@ -722,6 +862,8 @@ class SmartRouter:
                     max_tokens=max_tokens,
                     simulated_outages=simulated_outages,
                     simulated_latency_override_ms=simulate_latency_ms,
+                    tools=tools,
+                    tool_choice=tool_choice,
                 )
                 primary_latency_ms = round(latency_ms, 2)
                 within_sla = primary_cb.record_success(latency_ms)
@@ -738,8 +880,8 @@ class SmartRouter:
                         failover_triggered=False,
                         primary_failed=False,
                         primary_latency_ms=primary_latency_ms,
+                        tool_calls=t_calls,
                     )
-                # Latency exceeded 4000ms SLA -> circuit breaker tripped OPEN; fail over immediately!
                 failover_triggered = True
                 primary_failed = True
                 failover_reason = (
@@ -760,7 +902,6 @@ class SmartRouter:
                 f"bypassing unhealthy upstream."
             )
 
-        # Automatic Failover to Secondary Healthy Provider
         secondary_provider, secondary_model = self._fallback_target(primary_provider, complexity)
         secondary_cb = self.circuit_breakers[secondary_provider]
 
@@ -774,7 +915,7 @@ class SmartRouter:
             )
 
         try:
-            content, p_tok, c_tok, sec_latency_ms = await self._invoke_provider(
+            content, p_tok, c_tok, sec_latency_ms, sec_t_calls = await self._invoke_provider(
                 provider=secondary_provider,
                 model=secondary_model,
                 messages=messages,
@@ -782,6 +923,8 @@ class SmartRouter:
                 max_tokens=max_tokens,
                 simulated_outages=simulated_outages,
                 simulated_latency_override_ms=None,
+                tools=tools,
+                tool_choice=tool_choice,
             )
             secondary_cb.record_success(sec_latency_ms)
             self.failover_count += 1
@@ -809,6 +952,7 @@ class SmartRouter:
                 failover_reason=failover_reason,
                 primary_failed=primary_failed,
                 primary_latency_ms=primary_latency_ms,
+                tool_calls=sec_t_calls,
             )
         except ProviderOutageError as sec_exc:
             secondary_cb.record_failure(sec_exc.reason, latency_ms=sec_exc.latency_ms)

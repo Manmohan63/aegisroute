@@ -18,6 +18,44 @@ class ContentPart(BaseModel):
     text: Optional[str] = None
 
 
+class ToolFunctionDefinition(BaseModel):
+    """OpenAI function schema inside `tools` array."""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    description: Optional[str] = None
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolDefinition(BaseModel):
+    """OpenAI tool specification (`type: 'function'`)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: Literal["function"] = "function"
+    function: ToolFunctionDefinition
+
+
+class ToolCallFunction(BaseModel):
+    """Function name and serialized JSON arguments inside an assistant `tool_calls` entry."""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    arguments: str = "{}"
+
+
+class ToolCallItem(BaseModel):
+    """Single OpenAI tool call invocation."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str = Field(default_factory=lambda: f"call_{uuid.uuid4().hex[:12]}")
+    type: Literal["function"] = "function"
+    function: ToolCallFunction
+
+
 class ChatMessage(BaseModel):
     """Single conversational turn compatible with the OpenAI Chat Completions specification."""
 
@@ -26,6 +64,8 @@ class ChatMessage(BaseModel):
     role: Literal["system", "developer", "user", "assistant", "tool", "function"] = "user"
     content: Union[str, list[Union[ContentPart, dict[str, Any]]], None] = ""
     name: Optional[str] = None
+    tool_call_id: Optional[str] = None
+    tool_calls: Optional[list[ToolCallItem]] = None
 
     def extract_text(self) -> str:
         """Flatten string or structured content blocks into plain text."""
@@ -43,6 +83,8 @@ class ChatMessage(BaseModel):
 
     def with_text(self, new_text: str) -> "ChatMessage":
         """Return a copy of the message with sanitized text content."""
+        if self.content is None and not new_text:
+            return self
         return self.model_copy(update={"content": new_text})
 
 
@@ -56,6 +98,8 @@ class ChatCompletionRequest(BaseModel):
         description="Model identifier ('aegis-auto', 'gpt-4o', 'groq/llama-3.1-8b-instant', 'gemini/gemini-2.5-flash', etc.).",
     )
     messages: list[ChatMessage] = Field(..., min_length=1)
+    tools: Optional[list[ToolDefinition]] = None
+    tool_choice: Optional[Union[str, dict[str, Any]]] = None
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=1024, ge=1)
     top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
@@ -64,10 +108,11 @@ class ChatCompletionRequest(BaseModel):
 
 
 class AssistantMessage(BaseModel):
-    """Assistant completion message inside OpenAI Choice."""
+    """Assistant completion message inside OpenAI Choice (supports text or tool_calls)."""
 
     role: Literal["assistant"] = "assistant"
-    content: str
+    content: Optional[str] = None
+    tool_calls: Optional[list[ToolCallItem]] = None
 
 
 class ChatCompletionChoice(BaseModel):
@@ -198,6 +243,8 @@ class AutonomousAgentAction(BaseModel):
         "SREAgent",
         "CapacityForecaster",
         "RunbookExecutor",
+        "ToolFirewall",
+        "RedTeamRunner",
     ]
     action_type: str
     severity: Literal["info", "warning", "critical"] = "info"

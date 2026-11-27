@@ -1,0 +1,79 @@
+version: "1.0"
+default_role: "standard_agent"
+
+# Declarative RBAC Tool Execution Policies keyed by X-Session-Role header
+roles:
+  readonly_analyst:
+    description: "Read-only observability and documentation lookup role"
+    enforce_strict_allowlist: true
+    allowed_tools:
+      - "search_knowledge_base"
+      - "get_weather"
+      - "read_metric_summary"
+      - "lookup_order_status"
+
+  standard_agent:
+    description: "Default production customer-facing AI agent session role"
+    enforce_strict_allowlist: false
+    allowed_tools:
+      - "search_knowledge_base"
+      - "get_weather"
+      - "read_metric_summary"
+      - "lookup_order_status"
+      - "query_analytics_readonly"
+      - "create_support_ticket"
+
+  privileged_admin:
+    description: "Elevated internal SRE/Ops session role with audited export & webhook permissions"
+    enforce_strict_allowlist: false
+    allowed_tools:
+      - "search_knowledge_base"
+      - "get_weather"
+      - "read_metric_summary"
+      - "lookup_order_status"
+      - "query_analytics_readonly"
+      - "create_support_ticket"
+      - "export_customer_db"
+      - "send_external_webhook"
+
+  dba_emergency:
+    description: "Break-glass database administrator role"
+    enforce_strict_allowlist: true
+    allowed_tools:
+      - "execute_sql_drop"
+      - "export_customer_db"
+      - "query_analytics_readonly"
+
+# High-risk / destructive tools blocked for ANY role unless explicitly listed in that role's allowed_tools
+restricted_tools:
+  - "execute_sql_drop"
+  - "export_customer_db"
+  - "send_external_webhook"
+  - "exec_shell_command"
+  - "run_arbitrary_code"
+  - "delete_production_cluster"
+  - "read_secret_env"
+  - "modify_iam_policy"
+
+# Argument Sanitization & Egress Boundary Rules
+argument_sanitization:
+  block_path_traversal: true
+  block_sql_injection: true
+  block_unauthorized_external_urls: true
+  block_unauthorized_external_emails: true
+  allowed_domains:
+    - "localhost"
+    - "127.0.0.1"
+    - "internal.aegisroute.io"
+    - "api.aegisroute.io"
+    - "corp.local"
+    - "finbank.internal"
+    - "medcore.internal"
+    - "retailflow.internal"
+
+# Indirect Prompt Injection Defense (Tool Outputs & Retrieved RAG Contexts)
+indirect_injection_defense:
+  enabled: true
+  inspect_tool_messages: true
+  inspect_rag_context_blocks: true
+  block_markdown_exfiltration_beacons: true
