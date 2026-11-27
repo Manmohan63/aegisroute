@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from app.agent import AutonomousSREAgent
 from app.cache import SemanticCache
 from app.config import Settings, get_settings
+from app.forecaster import CapacityForecaster
 from app.models import (
     AegisGatewayMetadata,
     AgentLogsResponse,
@@ -44,7 +45,9 @@ from app.models import (
     RequestLogEntry,
 )
 from app.router import ProviderOutageError, SmartRouter
+from app.runbooks import RunbookExecutor
 from app.security import SecurityGuard
+from app.tenants import TenantManager, TenantQuotaError
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,6 +75,9 @@ class GatewayState:
             settings=self.settings,
             action_logger=self._record_router_action,
         )
+        self.tenants = TenantManager()
+        self.forecaster = CapacityForecaster()
+        self.runbooks = RunbookExecutor()
         self.agent = AutonomousSREAgent(gateway=self)
 
     def record_action(
@@ -166,6 +172,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "X-Aegis-PII-Redacted",
             "X-Aegis-Risk-Score",
             "X-Aegis-Blocked",
+            "X-Aegis-Tenant",
+            "X-Aegis-Tenant-Remaining-Tokens",
         ],
     )
 
@@ -186,6 +194,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         payload: ChatCompletionRequest,
         request: Request,
         response: Response,
+        x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-ID"),
         x_simulate_outage: Optional[str] = Header(default=None, alias="X-Simulate-Outage"),
         x_simulate_latency_ms: Optional[float] = Header(
             default=None, alias="X-Simulate-Latency-Ms"
@@ -194,11 +203,28 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             default=None, alias="X-Aegis-Bypass-Cache"
         ),
     ) -> Any:
-        """OpenAI-compatible Chat Completions endpoint with security, semantic cache & routing."""
+        """OpenAI-compatible Chat Completions endpoint with MSP isolation, security, cache & routing."""
         gw: GatewayState = request.app.state.gateway
         t_start = time.perf_counter()
         req_id = f"chatcmpl-aegis-{uuid.uuid4().hex[:16]}"
         now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Resolve optional MSP Tenant Profile from X-Tenant-ID header
+        try:
+            tenant = gw.tenants.get_tenant(x_tenant_id)
+        except TenantQuotaError as unknown_err:
+            return JSONResponse(
+                status_code=unknown_err.status_code,
+                content={
+                    "error": {
+                        "message": unknown_err.message,
+                        "type": "msp_tenant_policy_violation",
+                        "code": unknown_err.code,
+                        "tenant_id": unknown_err.tenant_id,
+                    }
+                },
+            )
+        active_tenant_id = tenant.tenant_id if tenant is not None else None
 
         # 1. Inspect full conversation payload for Prompt Injection / Jailbreak attacks
         combined_raw_prompt = "\n".join(m.extract_text() for m in payload.messages)
@@ -219,6 +245,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 ),
                 metadata={
                     "request_id": req_id,
+                    "tenant_id": active_tenant_id,
                     "risk_score": injection_scan.risk_score,
                     "threshold": gw.security.active_risk_threshold,
                     "matched_rules": injection_scan.matched_rules,
@@ -239,6 +266,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     status_code=status.HTTP_403_FORBIDDEN,
                     risk_score=injection_scan.risk_score,
                     complexity_tier="blocked",
+                    tenant_id=active_tenant_id,
                 )
             )
             return JSONResponse(
@@ -285,6 +313,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 ),
                 metadata={
                     "request_id": req_id,
+                    "tenant_id": active_tenant_id,
                     "count": len(all_redacted_entities),
                     "types": [e["type"] for e in all_redacted_entities],
                 },
@@ -298,6 +327,48 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 f"{m.role}: {m.extract_text()}" for m in sanitized_messages
             )
 
+        # 2b. Enforce MSP Multi-Tenant Quotas, Rate Limits, Budget Caps & Model Allowlists
+        if tenant is not None:
+            est_prompt_tokens = SmartRouter.estimate_tokens(cache_query)
+            try:
+                gw.tenants.authorize_request(
+                    tenant=tenant,
+                    requested_model=payload.model,
+                    estimated_prompt_tokens=est_prompt_tokens,
+                )
+            except TenantQuotaError as quota_err:
+                elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                if quota_err.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                    inc_429 = gw.runbooks.execute_429_burst_runbook(
+                        tenant=tenant,
+                        violation_code=quota_err.code,
+                        prompt_preview=cache_query[:120],
+                    )
+                    if inc_429 is not None:
+                        gw.record_action(
+                            agent="RunbookExecutor",
+                            action_type="runbook_429_burst_mitigated",
+                            severity="critical",
+                            description=inc_429.remediation_executed,
+                            metadata=inc_429.to_dict(),
+                        )
+                return JSONResponse(
+                    status_code=quota_err.status_code,
+                    content={
+                        "error": {
+                            "message": quota_err.message,
+                            "type": "msp_tenant_policy_violation",
+                            "code": quota_err.code,
+                            "tenant_id": tenant.tenant_id,
+                        }
+                    },
+                    headers={
+                        "X-Aegis-Tenant": tenant.tenant_id,
+                        "X-Aegis-Tenant-Remaining-Tokens": str(tenant.remaining_tokens),
+                        "X-Aegis-Latency-Ms": f"{elapsed_ms:.2f}",
+                    },
+                )
+
         # Bypass cache when chaos simulation headers are explicitly supplied so live outage
         # tests deterministically exercise SmartRouter and CircuitBreaker transitions.
         bypass_cache = (
@@ -306,9 +377,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             or (x_simulate_latency_ms is not None)
         )
 
-        # 3. Semantic Cache Lookup (Cosine >= active_similarity_threshold + Polarity/Negation Guard)
+        # 3. Tenant-Isolated Semantic Cache Lookup
         if not bypass_cache:
-            cache_result = await gw.cache.lookup(cache_query)
+            tenant_sim_override = (
+                gw.settings.AGENT_AGGRESSIVE_CACHE_THRESHOLD
+                if (tenant is not None and tenant.aggressive_cache_enabled)
+                else None
+            )
+            cache_result = await gw.cache.lookup(
+                cache_query,
+                tenant_id=active_tenant_id,
+                similarity_override=tenant_sim_override,
+            )
             if cache_result.hit and cache_result.entry is not None:
                 elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
                 cached_payload = cache_result.entry.response_payload
@@ -324,6 +404,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     cache_hit=True,
                 )
 
+                if tenant is not None:
+                    gw.tenants.record_usage(
+                        tenant=tenant,
+                        prompt_tokens=p_tok,
+                        completion_tokens=c_tok,
+                        latency_ms=elapsed_ms,
+                        model=cached_model,
+                        prompt_preview=cache_query[:120],
+                        status_code=status.HTTP_200_OK,
+                        cache_hit=True,
+                    )
+
                 gw.record_action(
                     agent="SemanticCache",
                     action_type="semantic_cache_hit",
@@ -335,6 +427,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     ),
                     metadata={
                         "request_id": req_id,
+                        "tenant_id": active_tenant_id,
                         "similarity": cache_result.similarity,
                         "backend": cache_result.backend,
                         "cost_saved_usd": cost_saved,
@@ -358,6 +451,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         pii_redacted=redacted_placeholders,
                         failover=False,
                         complexity_tier="cached",
+                        tenant_id=active_tenant_id,
                     )
                 )
 
@@ -368,6 +462,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 response.headers["X-Aegis-Failover"] = "false"
                 response.headers["X-Aegis-PII-Redacted"] = str(len(all_redacted_entities))
                 response.headers["X-Aegis-Risk-Score"] = f"{injection_scan.risk_score:.4f}"
+                if tenant is not None:
+                    response.headers["X-Aegis-Tenant"] = tenant.tenant_id
+                    response.headers["X-Aegis-Tenant-Remaining-Tokens"] = str(
+                        tenant.remaining_tokens
+                    )
 
                 return ChatCompletionResponse(
                     id=req_id,
@@ -396,14 +495,24 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         pii_entities=redacted_placeholders,
                         risk_score=injection_scan.risk_score,
                         failover_triggered=False,
+                        tenant_id=active_tenant_id,
                     ),
                 )
 
-        # 4. SmartRouter Execution with Complexity Classification & Circuit Breaker Failover
+        # 4. SmartRouter Execution with Tenant Model Governance & Circuit Breaker Failover
+        effective_model_req = payload.model
+        if tenant is not None:
+            prelim = gw.router.classify_complexity(
+                sanitized_messages, requested_model=payload.model
+            )
+            effective_model_req = gw.tenants.select_allowed_model(
+                tenant, prelim.target_model
+            )
+
         try:
             route_result = await gw.router.route_and_execute(
                 messages=sanitized_messages,
-                requested_model=payload.model,
+                requested_model=effective_model_req,
                 temperature=payload.temperature if payload.temperature is not None else 0.7,
                 max_tokens=payload.max_tokens if payload.max_tokens is not None else 1024,
                 simulate_outage_header=x_simulate_outage,
@@ -432,6 +541,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     pii_redacted=redacted_placeholders,
                     failover=True,
                     complexity_tier="unavailable",
+                    tenant_id=active_tenant_id,
                 )
             )
             return JSONResponse(
@@ -462,7 +572,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             cache_hit=False,
         )
 
-        # Persist successful completion into SemanticCache (unless chaos simulation was active)
+        # Persist successful completion into Tenant-Isolated SemanticCache
         if not bypass_cache:
             await gw.cache.store(
                 prompt=cache_query,
@@ -475,7 +585,58 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     },
                 },
                 model=route_result.model,
+                tenant_id=active_tenant_id,
+                ttl_seconds_override=tenant.cache_ttl_seconds_override if tenant else None,
             )
+
+        # 5. Update MSP Tenant Accounting, SLA Checks, Predictive Forecaster & Runbooks
+        if tenant is not None:
+            sla_breached, _ = gw.tenants.record_usage(
+                tenant=tenant,
+                prompt_tokens=route_result.prompt_tokens,
+                completion_tokens=route_result.completion_tokens,
+                latency_ms=total_latency_ms,
+                model=route_result.model,
+                prompt_preview=cache_query[:120],
+                status_code=status.HTTP_200_OK,
+                cache_hit=False,
+            )
+            if sla_breached:
+                sla_report = gw.runbooks.execute_latency_sla_runbook(
+                    tenant=tenant,
+                    observed_latency_ms=total_latency_ms,
+                    upstream_model=route_result.model,
+                    prompt_preview=cache_query[:120],
+                )
+                if sla_report is not None:
+                    gw.record_action(
+                        agent="RunbookExecutor",
+                        action_type="runbook_latency_sla_spike",
+                        severity="warning",
+                        description=sla_report.remediation_executed,
+                        metadata=sla_report.to_dict(),
+                    )
+
+            _, crunch_warning = gw.forecaster.evaluate_and_warn(tenant)
+            if crunch_warning is not None:
+                gw.record_action(
+                    agent="CapacityForecaster",
+                    action_type="capacity_crunch_warning",
+                    severity="warning",
+                    description=crunch_warning.summary,
+                    metadata=crunch_warning.to_dict(),
+                )
+                crunch_report = gw.runbooks.execute_capacity_crunch_runbook(
+                    tenant=tenant,
+                    warning=crunch_warning,
+                )
+                gw.record_action(
+                    agent="RunbookExecutor",
+                    action_type="runbook_capacity_crunch_mitigated",
+                    severity="warning",
+                    description=crunch_report.remediation_executed,
+                    metadata=crunch_report.to_dict(),
+                )
 
         gw.record_request_log(
             RequestLogEntry(
@@ -497,6 +658,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 pii_redacted=redacted_placeholders,
                 failover=route_result.failover_triggered,
                 complexity_tier=route_result.complexity.tier,
+                tenant_id=active_tenant_id,
             )
         )
 
@@ -509,6 +671,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         )
         response.headers["X-Aegis-PII-Redacted"] = str(len(all_redacted_entities))
         response.headers["X-Aegis-Risk-Score"] = f"{injection_scan.risk_score:.4f}"
+        if tenant is not None:
+            response.headers["X-Aegis-Tenant"] = tenant.tenant_id
+            response.headers["X-Aegis-Tenant-Remaining-Tokens"] = str(tenant.remaining_tokens)
 
         return ChatCompletionResponse(
             id=req_id,
@@ -537,6 +702,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 risk_score=injection_scan.risk_score,
                 failover_triggered=route_result.failover_triggered,
                 primary_provider=route_result.primary_provider,
+                tenant_id=active_tenant_id,
             ),
         )
 
@@ -613,6 +779,30 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "circuit_breakers": {
                 name: cb.snapshot() for name, cb in gw.router.circuit_breakers.items()
             },
+        }
+
+    @app_instance.get("/api/msp/tenants")
+    async def get_msp_tenants(request: Request) -> dict[str, Any]:
+        """Return all managed MSP enterprise tenants with quotas, SLAs, spend & 60-min forecasts."""
+        gw: GatewayState = request.app.state.gateway
+        tenant_list = [
+            t.to_dict(forecast=gw.forecaster.forecast_tenant(t).to_dict())
+            for t in gw.tenants.tenants.values()
+        ]
+        return {
+            "total_tenants": len(tenant_list),
+            "tenants": tenant_list,
+        }
+
+    @app_instance.get("/api/msp/incidents")
+    async def get_msp_incidents(request: Request) -> dict[str, Any]:
+        """Return autonomous MSP Incident Reports (Markdown + root-cause correlation) & crunch warnings."""
+        gw: GatewayState = request.app.state.gateway
+        return {
+            "total_incidents": len(gw.runbooks.incidents),
+            "total_sla_downtime_prevented_minutes": gw.runbooks.total_downtime_prevented_minutes,
+            "active_capacity_warnings": [w.to_dict() for w in gw.forecaster.warnings],
+            "incidents": [inc.to_dict() for inc in gw.runbooks.incidents],
         }
 
     return app_instance

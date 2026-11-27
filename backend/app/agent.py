@@ -485,11 +485,14 @@ class AutonomousSREAgent:
         self.gateway.security.reset_policy()
         self.gateway.cache.reset_policy()
         self.gateway.router.reset_policy()
+        self.gateway.forecaster.reset()
+        self.gateway.runbooks.reset()
 
         if clear_telemetry:
             self.gateway.time_series.clear()
             self.gateway.autonomous_actions.clear()
             self.gateway.security.blocked_events.clear()
+            self.gateway.tenants.reset()
             await self.gateway.cache.clear()
 
         now_iso = datetime.now(timezone.utc).isoformat()

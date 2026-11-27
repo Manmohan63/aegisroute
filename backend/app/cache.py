@@ -367,6 +367,7 @@ class CacheEntry:
     created_at: float
     expires_at: float
     hit_count: int = 0
+    tenant_id: str = "public"
 
 
 @dataclass
@@ -580,6 +581,7 @@ class SemanticCache:
                 "created_at": entry.created_at,
                 "expires_at": entry.expires_at,
                 "hit_count": entry.hit_count,
+                "tenant_id": entry.tenant_id,
             }
         )
 
@@ -623,8 +625,13 @@ class SemanticCache:
 
         return "in-memory"
 
-    async def lookup(self, prompt: str) -> CacheLookupResult:
-        """Search vector store for a semantically equivalent prompt (cosine >= 0.92 + polarity match)."""
+    async def lookup(
+        self,
+        prompt: str,
+        tenant_id: Optional[str] = None,
+        similarity_override: Optional[float] = None,
+    ) -> CacheLookupResult:
+        """Search vector store for a semantically equivalent prompt scoped by `tenant_id`."""
         if not prompt or not prompt.strip():
             self.misses += 1
             return CacheLookupResult(hit=False)
@@ -640,11 +647,20 @@ class SemanticCache:
             self.misses += 1
             return CacheLookupResult(hit=False, backend=store_backend)
 
+        effective_tenant = (tenant_id or "public").strip().lower()
+        threshold = (
+            similarity_override
+            if similarity_override is not None
+            else self.active_similarity_threshold
+        )
+
         best_score = -1.0
         best_entry: Optional[CacheEntry] = None
         polarity_blocked = False
 
         for candidate in entries:
+            if candidate.tenant_id != effective_tenant:
+                continue
             if candidate.embedding_backend != emb_backend:
                 continue
             cand_vec = np.asarray(candidate.embedding, dtype=np.float32)
@@ -653,7 +669,7 @@ class SemanticCache:
 
             # Vectors are L2-normalized at creation, so dot product equals cosine similarity
             sim = float(np.dot(query_vec, cand_vec))
-            if sim >= self.active_similarity_threshold:
+            if sim >= threshold:
                 if has_polarity_conflict(prompt, candidate.prompt):
                     polarity_blocked = True
                     self.polarity_rejections += 1
@@ -668,7 +684,7 @@ class SemanticCache:
                     best_score = sim
                     best_entry = candidate
 
-        if best_entry is not None and best_score >= self.active_similarity_threshold:
+        if best_entry is not None and best_score >= threshold:
             best_entry.hit_count += 1
             self.hits += 1
             return CacheLookupResult(
@@ -677,7 +693,7 @@ class SemanticCache:
                 entry=best_entry,
                 matched_prompt=best_entry.prompt,
                 backend=store_backend,
-                metadata={"embedding_backend": emb_backend},
+                metadata={"embedding_backend": emb_backend, "tenant_id": effective_tenant},
             )
 
         self.misses += 1
@@ -688,6 +704,7 @@ class SemanticCache:
             metadata={
                 "embedding_backend": emb_backend,
                 "polarity_rejected": polarity_blocked,
+                "tenant_id": effective_tenant,
             },
         )
 
@@ -696,13 +713,21 @@ class SemanticCache:
         prompt: str,
         response_payload: dict[str, Any],
         model: str,
+        tenant_id: Optional[str] = None,
+        ttl_seconds_override: Optional[int] = None,
     ) -> CacheEntry:
-        """Embed and persist a sanitized prompt + LLM completion into the cache."""
+        """Embed and persist a sanitized prompt + LLM completion into the tenant-isolated cache."""
         vec, emb_backend = await self.embed_text(prompt)
         now = time.time()
-        key = hashlib.sha256(f"{emb_backend}:{normalize_text(prompt)}".encode("utf-8")).hexdigest()[
-            :24
-        ]
+        effective_tenant = (tenant_id or "public").strip().lower()
+        ttl = (
+            ttl_seconds_override
+            if ttl_seconds_override is not None
+            else self.settings.CACHE_TTL_SECONDS
+        )
+        key = hashlib.sha256(
+            f"{effective_tenant}:{emb_backend}:{normalize_text(prompt)}".encode("utf-8")
+        ).hexdigest()[:24]
         entry = CacheEntry(
             key=key,
             prompt=prompt,
@@ -711,8 +736,9 @@ class SemanticCache:
             response_payload=response_payload,
             model=model,
             created_at=now,
-            expires_at=now + self.settings.CACHE_TTL_SECONDS,
+            expires_at=now + ttl,
             hit_count=0,
+            tenant_id=effective_tenant,
         )
         await self._persist_entry(entry)
         return entry

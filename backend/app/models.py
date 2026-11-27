@@ -101,6 +101,7 @@ class AegisGatewayMetadata(BaseModel):
     risk_score: float = 0.0
     failover_triggered: bool = False
     primary_provider: Optional[str] = None
+    tenant_id: Optional[str] = None
 
 
 class ChatCompletionResponse(BaseModel):
@@ -180,15 +181,24 @@ class RequestLogEntry(BaseModel):
     pii_redacted: list[str] = Field(default_factory=list)
     failover: bool = False
     complexity_tier: str = "simple"
+    tenant_id: Optional[str] = None
 
 
 class AutonomousAgentAction(BaseModel):
-    """Autonomous decision emitted by SecurityGuard, SemanticCache, SmartRouter, or SREAgent."""
+    """Autonomous decision emitted by SecurityGuard, SemanticCache, SmartRouter, SREAgent, or MSP Runbooks."""
 
     id: str = Field(default_factory=lambda: f"act-{uuid.uuid4().hex[:10]}")
     timestamp: float = Field(default_factory=time.time)
     iso_time: str
-    agent: Literal["SecurityGuard", "SemanticCache", "SmartRouter", "ChaosEngine", "SREAgent"]
+    agent: Literal[
+        "SecurityGuard",
+        "SemanticCache",
+        "SmartRouter",
+        "ChaosEngine",
+        "SREAgent",
+        "CapacityForecaster",
+        "RunbookExecutor",
+    ]
     action_type: str
     severity: Literal["info", "warning", "critical"] = "info"
     description: str
