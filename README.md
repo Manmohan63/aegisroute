@@ -92,15 +92,24 @@ npm run dev
 
 ---
 
-## Dashboard Screenshots
+## Visual Walkthrough & Hackathon Submission Gallery
 
-### Command-Center Overview (KPI Strip, Stage Playground, Recharts Latency & SRE Feed)
+- **Deep-Dive Architecture Spec**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **3-Minute Live Stage Demo & Pitch Script**: [`docs/PITCH.md`](docs/PITCH.md)
 
-![AegisRoute Command-Center Dashboard](docs/dashboard-command-center.png)
+### 1. Command-Center Hero (`docs/images/dashboard-hero.png`)
+*Populated with real 100-request `benchmarks/load_test.py` telemetry, showing sub-3ms Semantic Cache `HIT`s, Recharts Direct-vs-Gateway latency speedup, and High Alert (`0.55`) protection.*
 
-> **Additional Stage Demo Screenshot Placeholders**
-> - `[Placeholder: docs/screenshot-chaos-failover.png]` — *Groq Circuit Breaker `OPEN` + Automatic Failover to `gemini/gemini-2.5-flash` + Trigger A Root-Cause Card*
-> - `[Placeholder: docs/screenshot-high-alert-403.png]` — *Trigger B High Alert Mode (`0.55` risk floor) + HTTP `403` Adversarial Jailbreak Block*
+![AegisRoute Command-Center Hero](docs/images/dashboard-hero.png)
+
+### 2. Live Chaos Outage Failover, `HTTP 403` Firewall Block & Autonomous Root-Cause Card (`docs/images/firewall-failover.png`)
+*Showing `Groq` Circuit Breaker tripped `OPEN` (`0%` drained weight), seamless `100%` traffic shift to `Gemini 2.5`, live `ROOT-CAUSE CARD (GROQ)` remediation in the SRE feed, and deterministic `HTTP 403 BLOCKED` jailbreak mitigation.*
+
+![AegisRoute Firewall Block & Circuit Breaker Failover](docs/images/firewall-failover.png)
+
+### 3. Four-Stage Pipeline & SRE Control Plane (`docs/images/architecture-diagram.png`)
+
+![AegisRoute Pipeline Architecture](docs/images/architecture-diagram.png)
 
 ---
 
