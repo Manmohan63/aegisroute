@@ -6,7 +6,7 @@ Benchmarks all three flagship operational pillars of AegisRoute against `http://
   2. Mode 2 — Multi-Tenant MSP Isolation, Predictive Capacity Forecaster & Auto-Failover (30 requests)
   3. Mode 3 — Agentic Tool Firewall (`PolicyEngine`) & 15-Vector Red-Team Audit (25 security checks)
 
-Outputs clean GitHub-Flavored Markdown tables ready for README.md and hackathon submissions.
+Outputs clean GitHub-Flavored Markdown tables ready for README.md and CI performance reports.
 """
 
 from __future__ import annotations

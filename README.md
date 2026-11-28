@@ -12,7 +12,6 @@ Point any existing OpenAI SDK, LangChain, LlamaIndex, CrewAI, or AutoGen agent (
 ## System Architecture
 
 > Full architectural deep dive & dual topology diagrams: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-> 3-minute hackathon stage script: [`docs/PITCH.md`](docs/PITCH.md) | Devpost & Unstop submission copy: [`docs/SUBMISSION_COPY.md`](docs/SUBMISSION_COPY.md)
 
 ```mermaid
 flowchart TD
@@ -255,8 +254,6 @@ curl -s http://localhost:8000/api/msp/incidents | python3 -m json.tool
 │   └── load_test.py                # Unified 3-mode async httpx benchmark harness
 ├── docs/
 │   ├── ARCHITECTURE.md             # Dual Mermaid architecture specifications
-│   ├── PITCH.md                    # 180-second hackathon demo & pitch script
-│   ├── SUBMISSION_COPY.md          # Ready-to-paste Devpost & Unstop copy (Tracks A & B)
 │   └── images/                     # 2x Retina screenshots of all views
 └── docker-compose.yml              # Full-stack orchestration (:8000 + :3000)
 ```

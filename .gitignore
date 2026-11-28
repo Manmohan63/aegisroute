@@ -24,3 +24,7 @@ frontend/.env.local
 # OS / Editor
 .DS_Store
 *.swp
+
+# Local Prep Notes (Never Commit to Public Repo)
+docs/PITCH.md
+docs/SUBMISSION_COPY.md
