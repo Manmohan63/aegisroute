@@ -53,6 +53,7 @@ from app.models import (
     ToolCallItem,
     ToolDefinition,
 )
+from app.provenance import assert_not_tainted
 
 logger = logging.getLogger("aegisroute.router")
 
@@ -394,6 +395,7 @@ class SmartRouter:
         requested_model: str = "aegis-auto",
     ) -> ComplexityClassification:
         """Classify prompt complexity and select optimal target provider & model."""
+        assert_not_tainted((messages, requested_model), context="SmartRouter.classify_complexity")
         combined_text = "\n".join(m.extract_text() for m in messages if m.role != "system")
         if not combined_text.strip():
             combined_text = "\n".join(m.extract_text() for m in messages)

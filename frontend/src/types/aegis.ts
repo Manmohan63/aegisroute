@@ -21,6 +21,8 @@ export interface RequestLogEntry {
   pii_redacted: string[];
   failover: boolean;
   complexity_tier: string;
+  tenant_id?: string | null;
+  audit_hash?: string | null;
 }
 
 export interface CircuitBreakerSnapshot {
@@ -67,7 +69,8 @@ export interface AutonomousAgentAction {
     | "ToolFirewall"
     | "RedTeamRunner"
     | "CapacityForecaster"
-    | "RunbookExecutor";
+    | "RunbookExecutor"
+    | "AuditRecorder";
   action_type: string;
   severity: "info" | "warning" | "critical";
   description: string;
@@ -324,4 +327,52 @@ export interface LiveGuardrailProbeResult {
   requestPayloadJson: string;
   responseBodyJson: string;
   timestamp: string;
+}
+
+export interface AuditDecisionVector {
+  status_code: number;
+  cache_status: string;
+  routed_model: string;
+  blocked: boolean;
+  error_code: string | null;
+  finish_reason: string | null;
+  output_digest: string;
+}
+
+export interface AuditTraceSummary {
+  seq: number;
+  trace_id: string;
+  timestamp_iso: string;
+  prev_hash: string;
+  event_hash: string;
+  decision_hash: string;
+  decision_output: AuditDecisionVector;
+}
+
+export interface AuditChainStatusResponse {
+  chain_verified: boolean;
+  total_events: number;
+  genesis_hash: string;
+  tip_hash: string;
+  broken_at_seq: number | null;
+  log_path: string;
+  recent_traces: AuditTraceSummary[];
+}
+
+export interface ReplayTraceResponse {
+  trace_id: string;
+  seq: number;
+  timestamp_iso: string;
+  reproduces_live: boolean;
+  hash_verified: boolean;
+  prev_hash: string;
+  event_hash: string;
+  recorded_decision_hash: string;
+  replayed_decision_hash: string;
+  offline_mode: boolean;
+  network_calls_made: number;
+  replayed_decision: AuditDecisionVector;
+  recorded_decision: AuditDecisionVector;
+  steps_count: number;
+  steps: Record<string, unknown>[];
 }

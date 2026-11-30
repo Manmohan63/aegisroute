@@ -289,6 +289,12 @@ class TenantManager:
         now: Optional[float] = None,
     ) -> None:
         """Enforce tenant rate limits, token quotas, monthly budget caps, and model allowlists."""
+        from app.provenance import assert_not_tainted
+
+        assert_not_tainted(
+            (tenant.tenant_id, requested_model),
+            context="TenantManager.authorize_request",
+        )
         ts_now = now if now is not None else time.time()
 
         # 1. Explicit model allowlist check when caller pins a provider/model (e.g. gemini/gemini-2.5-pro)

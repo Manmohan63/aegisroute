@@ -1,5 +1,6 @@
 import {
   AgentLogsResponse,
+  AuditChainStatusResponse,
   GuardrailPoliciesResponse,
   GuardrailRuleId,
   LiveGuardrailProbeResult,
@@ -8,6 +9,7 @@ import {
   MspTenantsResponse,
   PlaygroundExecutionResult,
   RedTeamScorecardResponse,
+  ReplayTraceResponse,
 } from "@/types/aegis";
 
 export const GATEWAY_TARGET_URL =
@@ -371,4 +373,31 @@ export async function fireLiveGuardrailProbe(
     responseBodyJson: JSON.stringify(body, null, 2),
     timestamp: new Date().toLocaleTimeString(),
   };
+}
+
+export async function fetchAuditChainStatus(): Promise<AuditChainStatusResponse> {
+  const res = await fetch(`${API_PREFIX}/api/audit/status`, {
+    method: "GET",
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Audit status fetch failed: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function replayRecordedTrace(
+  traceId: string
+): Promise<ReplayTraceResponse> {
+  const res = await fetch(
+    `${API_PREFIX}/api/replay/${encodeURIComponent(traceId)}`,
+    {
+      method: "POST",
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`Trace replay failed: HTTP ${res.status}`);
+  }
+  return res.json();
 }

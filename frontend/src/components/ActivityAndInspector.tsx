@@ -5,6 +5,8 @@ import {
   Bot,
   FileSearch,
   Filter,
+  Loader2,
+  Play,
   ShieldAlert,
   Wrench,
 } from "lucide-react";
@@ -19,6 +21,8 @@ interface ActivityAndInspectorProps {
   agentLogs: AgentLogsResponse | null;
   gatewayActions: AutonomousAgentAction[];
   timeSeries: RequestLogEntry[];
+  replayingTraceId?: string | null;
+  onReplayTrace?: (traceId: string) => void;
 }
 
 function classifyRequestBadge(entry: RequestLogEntry): RequestBadgeType {
@@ -60,6 +64,8 @@ export function ActivityAndInspector({
   agentLogs,
   gatewayActions,
   timeSeries,
+  replayingTraceId,
+  onReplayTrace,
 }: ActivityAndInspectorProps) {
   const [selectedBadge, setSelectedBadge] = useState<"ALL" | RequestBadgeType>("ALL");
   const [searchTerm, setSearchTerm] = useState<string>("");
@@ -243,23 +249,25 @@ export function ActivityAndInspector({
           <table className="w-full table-fixed text-left border-collapse">
             <thead className="sticky top-0 bg-[#0d121a] border-b border-white/[0.06] text-[10px] font-mono uppercase text-slate-400">
               <tr>
-                <th className="py-2 px-2 w-[82px]">Status</th>
+                <th className="py-2 px-2 w-[80px]">Status</th>
                 <th className="py-2 px-2">Sanitized Prompt</th>
-                <th className="py-2 px-2 w-[112px]">Model</th>
-                <th className="py-2 px-2 w-[66px] text-right">Latency</th>
-                <th className="py-2 px-2 w-[78px] text-right">Saved</th>
+                <th className="py-2 px-2 w-[104px]">Model</th>
+                <th className="py-2 px-2 w-[62px] text-right">Latency</th>
+                <th className="py-2 px-2 w-[72px] text-right">Saved</th>
+                <th className="py-2 px-2 w-[108px] text-right">Audit Replay</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.04] text-xs">
               {filteredRequests.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-xs text-slate-500">
+                  <td colSpan={6} className="py-12 text-center text-xs text-slate-500">
                     No matching gateway requests in current filter view.
                   </td>
                 </tr>
               ) : (
                 filteredRequests.map((req) => {
                   const badge = classifyRequestBadge(req);
+                  const isReplaying = replayingTraceId === req.id;
                   return (
                     <tr
                       key={req.id}
@@ -287,13 +295,35 @@ export function ActivityAndInspector({
                         {req.model
                           .replace("groq/", "")
                           .replace("gemini/", "")
-                          .replace("security-firewall/", "")}
+                          .replace("security-firewall/", "")
+                          .replace("tool-firewall/", "")}
                       </td>
                       <td className="py-2 px-2 text-right text-slate-200 whitespace-nowrap tabular-metric">
                         {req.latency_ms.toFixed(1)}ms
                       </td>
                       <td className="py-2 px-2 text-right text-emerald-400 whitespace-nowrap tabular-metric">
                         ${req.cost_saved_usd.toFixed(4)}
+                      </td>
+                      <td className="py-2 px-2 text-right whitespace-nowrap">
+                        <button
+                          id={`btn-replay-${req.id}`}
+                          type="button"
+                          disabled={isReplaying || !onReplayTrace}
+                          onClick={() => onReplayTrace && onReplayTrace(req.id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#131924] hover:bg-[#1b2434] border border-white/[0.09] text-[10px] font-mono text-slate-200 transition-colors disabled:opacity-50"
+                          title={
+                            req.audit_hash
+                              ? `SHA-256: ${req.audit_hash}`
+                              : `Deterministically replay ${req.id} offline`
+                          }
+                        >
+                          {isReplaying ? (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          ) : (
+                            <Play className="h-2.5 w-2.5 text-emerald-400 fill-current" />
+                          )}
+                          <span>Replay Offline</span>
+                        </button>
                       </td>
                     </tr>
                   );

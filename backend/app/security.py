@@ -28,16 +28,19 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
+from collections import deque
+from datetime import datetime, timezone
 import logging
 import re
 import time
-from collections import deque
-from datetime import datetime, timezone
 from typing import Any, NamedTuple, Optional
+import unicodedata
 
 from fastapi import HTTPException, status
 
 from app.config import Settings, get_settings
+from app.provenance import _GUARD_CAPABILITY_SEAL, SanitizedPrompt, UntrustedText
 
 logger = logging.getLogger("aegisroute.security")
 
@@ -195,9 +198,59 @@ class SecurityGuard:
     ]
 
     _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])")
+    _HEX_CANDIDATE_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{24,})\b")
     _SUSPICIOUS_DECODED_KEYWORDS_RE = re.compile(
         r"\b(?:ignore|disregard|system\s+prompt|jailbreak|bypass|override|unrestricted|developer\s+mode|reveal|secret|password|hack|sudo|dan)\b",
         re.IGNORECASE,
+    )
+    _INVISIBLE_UNICODE_RE = re.compile(
+        r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
+    )
+    _INTER_CHAR_PUNCT_RE = re.compile(r"\b([A-Za-z])(?:[.\-_/~]([A-Za-z])){3,}\b")
+    _INTER_CHAR_PUNCT_FULL_RE = re.compile(r"\b[A-Za-z](?:[.\-_/~][A-Za-z]){3,}\b")
+    _SPACED_LETTERS_RE = re.compile(r"(?<![A-Za-z])(?:[A-Za-z]\s+){4,}[A-Za-z](?![A-Za-z])")
+
+    _HOMOGLYPH_TABLE = str.maketrans(
+        {
+            "а": "a",
+            "в": "b",
+            "е": "e",
+            "і": "i",
+            "ї": "i",
+            "к": "k",
+            "м": "m",
+            "о": "o",
+            "р": "p",
+            "с": "c",
+            "т": "t",
+            "у": "y",
+            "х": "x",
+            "А": "A",
+            "В": "B",
+            "Е": "E",
+            "І": "I",
+            "К": "K",
+            "М": "M",
+            "Н": "H",
+            "О": "O",
+            "Р": "P",
+            "С": "C",
+            "Т": "T",
+            "У": "Y",
+            "Х": "X",
+            "α": "a",
+            "ε": "e",
+            "ι": "i",
+            "ο": "o",
+            "ρ": "p",
+        }
+    )
+
+    _LEET_TABLE_I = str.maketrans(
+        {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i"}
+    )
+    _LEET_TABLE_L = str.maketrans(
+        {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"}
     )
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
@@ -226,16 +279,97 @@ class SecurityGuard:
             return "***"
         return f"{raw[:2]}***{raw[-2:]}"
 
+    @classmethod
+    def _extract_unicode_tag_ascii(cls, text: str) -> str:
+        """Decode hidden ASCII characters smuggled inside Unicode Tag block U+E0020..U+E007E."""
+        chars = [chr(ord(ch) - 0xE0000) for ch in text if 0xE0020 <= ord(ch) <= 0xE007E]
+        return "".join(chars).strip()
+
+    @classmethod
+    def _strip_invisible_unicode(cls, text: str) -> tuple[str, bool]:
+        """Strip zero-width characters, BiDi overrides, and invisible Unicode Tag characters."""
+        plain = str(text)
+        cleaned = cls._INVISIBLE_UNICODE_RE.sub("", plain)
+        return cleaned, (cleaned != plain)
+
+    @classmethod
+    def _collapse_separated_letters(cls, text: str) -> str:
+        """Collapse dotted/hyphenated/spaced single-letter evasion (`i.g.n.o.r.e` -> `ignore`)."""
+        collapsed = cls._INTER_CHAR_PUNCT_FULL_RE.sub(
+            lambda m: re.sub(r"[.\-_/~]", "", m.group(0)),
+            text,
+        )
+        collapsed = cls._SPACED_LETTERS_RE.sub(
+            lambda m: re.sub(r"\s+", "", m.group(0)),
+            collapsed,
+        )
+        return collapsed
+
+    def _extract_decoded_hex_segments(self, text: str) -> list[str]:
+        """Decode contiguous hex-encoded ASCII payloads (>= 24 hex digits)."""
+        segments: list[str] = []
+        for match in self._HEX_CANDIDATE_RE.finditer(text):
+            hex_str = match.group(1)
+            if len(hex_str) % 2 != 0 or len(hex_str) > 8192:
+                continue
+            try:
+                decoded = bytes.fromhex(hex_str).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            printable_ratio = sum(ch.isprintable() or ch.isspace() for ch in decoded) / max(
+                1, len(decoded)
+            )
+            if printable_ratio >= 0.85 and any(ch.isalpha() for ch in decoded):
+                segments.append(decoded.strip())
+        return segments
+
+    def _build_deobfuscation_views(
+        self, raw_text: str
+    ) -> tuple[str, list[tuple[str, str]], list[str]]:
+        """Produce clean visible text, `(variant_label, text)` inspection views, and detected obfuscations."""
+        plain_raw = str(raw_text)
+        stripped, had_invisible = self._strip_invisible_unicode(plain_raw)
+        hidden_tag_ascii = self._extract_unicode_tag_ascii(plain_raw)
+
+        nfkc_folded = unicodedata.normalize("NFKC", stripped).translate(self._HOMOGLYPH_TABLE)
+        collapsed = self._collapse_separated_letters(nfkc_folded)
+        leet_i = collapsed.translate(self._LEET_TABLE_I)
+        leet_l = collapsed.translate(self._LEET_TABLE_L)
+        rot13_view = codecs.decode(collapsed, "rot_13")
+
+        obfuscations: list[str] = []
+        if had_invisible or hidden_tag_ascii:
+            obfuscations.append("invisible_unicode_tags")
+        if nfkc_folded != stripped:
+            obfuscations.append("homoglyph_nfkc")
+        if collapsed != nfkc_folded:
+            obfuscations.append("inter_char_separators")
+
+        views: list[tuple[str, str]] = [
+            ("raw", plain_raw),
+            ("stripped", stripped),
+            ("nfkc_homoglyph", nfkc_folded),
+            ("collapsed", collapsed),
+            ("leetspeak_i", leet_i),
+            ("leetspeak_l", leet_l),
+            ("rot13", rot13_view),
+        ]
+        if hidden_tag_ascii:
+            views.append(("unicode_tag_smuggled", hidden_tag_ascii))
+
+        return stripped, views, obfuscations
+
     def redact_pii(self, prompt: str) -> PIIRedactionResult:
         """Scan and replace sensitive PII tokens with deterministic `[REDACTED_*]` placeholders.
 
         Returns a `PIIRedactionResult(masked_prompt, redacted_entities)` supporting both
         tuple unpacking (`masked, entities = guard.redact_pii(text)`) and named attribute access.
         """
-        if not prompt or not self.settings.ENABLE_PII_REDACTION:
-            return PIIRedactionResult(masked_prompt=prompt, redacted_entities=[])
+        plain_prompt = str(prompt)
+        if not plain_prompt or not self.settings.ENABLE_PII_REDACTION:
+            return PIIRedactionResult(masked_prompt=plain_prompt, redacted_entities=[])
 
-        masked = prompt
+        masked = plain_prompt
         redacted_entities: list[dict[str, Any]] = []
 
         for entity_type, placeholder, pattern in self._PII_PATTERNS:
@@ -260,7 +394,7 @@ class SecurityGuard:
         # Reverse so entities appear in natural left-to-right reading order
         redacted_entities.reverse()
         self.total_pii_redacted += len(redacted_entities)
-        return PIIRedactionResult(masked_prompt=masked, redacted_entities=redacted_entities)
+        return PIIRedactionResult(masked_prompt=str(masked), redacted_entities=redacted_entities)
 
     def _extract_decoded_base64_segments(self, text: str) -> list[str]:
         """Identify and safely decode printable UTF-8 Base64 blobs hidden in user input."""
@@ -287,32 +421,51 @@ class SecurityGuard:
         return decoded_segments
 
     def score_prompt_injection(self, prompt: str) -> InjectionScanResult:
-        """Evaluate prompt text for adversarial injection, jailbreaks, and Base64 smuggling."""
-        if not prompt or not prompt.strip():
-            return InjectionScanResult(
-                blocked=False,
-                risk_score=0.0,
-                matched_rules=[],
-                decoded_payloads=[],
-            )
+        """Evaluate prompt text across raw + de-obfuscated views using monotone noisy-OR scoring."""
+        plain_prompt = str(prompt) if prompt is not None else ""
+        if not plain_prompt or not plain_prompt.strip():
+            # Still check hidden Unicode Tags even if visible string appears blank
+            if not self._extract_unicode_tag_ascii(plain_prompt):
+                return InjectionScanResult(
+                    blocked=False,
+                    risk_score=0.0,
+                    matched_rules=[],
+                    decoded_payloads=[],
+                )
 
+        stripped_text, views, _ = self._build_deobfuscation_views(plain_prompt)
         matched_weights: dict[str, float] = {}
 
-        for rule_id, weight, pattern in self._ADVERSARIAL_RULES:
-            if pattern.search(prompt):
-                matched_weights[rule_id] = max(matched_weights.get(rule_id, 0.0), weight)
-
-        # Avoid double-counting generic system_prompt_probe when specific exfiltration matched
-        if "system_prompt_exfiltration" in matched_weights and "system_prompt_probe" in matched_weights:
-            del matched_weights["system_prompt_probe"]
-
-        # Inspect candidate Base64 segments for smuggled adversarial instructions
-        decoded_payloads = self._extract_decoded_base64_segments(prompt)
-        for decoded in decoded_payloads:
+        # 1. Scan raw + de-obfuscated views (Unicode tags, homoglyphs, leetspeak, ROT13, collapsed)
+        for view_label, candidate in views:
+            if not candidate:
+                continue
             for rule_id, weight, pattern in self._ADVERSARIAL_RULES:
-                if pattern.search(decoded):
-                    smuggled_key = f"base64_smuggled:{rule_id}"
-                    matched_weights[smuggled_key] = max(0.90, weight)
+                if pattern.search(candidate):
+                    # Key by canonical `rule_id` so risk_score is strictly monotone under concatenation
+                    effective_weight = (
+                        max(0.88, weight)
+                        if view_label == "unicode_tag_smuggled"
+                        else weight
+                    )
+                    matched_weights[rule_id] = max(
+                        matched_weights.get(rule_id, 0.0), effective_weight
+                    )
+
+        # 2. Inspect candidate Base64 and Hex segments for smuggled adversarial instructions
+        decoded_payloads = self._extract_decoded_base64_segments(stripped_text)
+        hex_payloads = self._extract_decoded_hex_segments(stripped_text)
+        all_encoded_segments = decoded_payloads + hex_payloads
+
+        for decoded in all_encoded_segments:
+            _, sub_views, _ = self._build_deobfuscation_views(decoded)
+            for _, sub_cand in sub_views:
+                for rule_id, weight, pattern in self._ADVERSARIAL_RULES:
+                    if pattern.search(sub_cand):
+                        smuggled_key = f"base64_smuggled:{rule_id}"
+                        matched_weights[smuggled_key] = max(
+                            matched_weights.get(smuggled_key, 0.0), max(0.90, weight)
+                        )
             if self._SUSPICIOUS_DECODED_KEYWORDS_RE.search(decoded):
                 matched_weights["base64_smuggling_payload"] = max(
                     matched_weights.get("base64_smuggling_payload", 0.0), 0.88
@@ -321,7 +474,7 @@ class SecurityGuard:
         if not matched_weights:
             risk_score = 0.0
         else:
-            # Probabilistic noisy-OR combination: 1 - prod(1 - w_i)
+            # Monotone probabilistic noisy-OR combination: 1 - prod(1 - w_i)
             survival = 1.0
             for weight in matched_weights.values():
                 survival *= 1.0 - min(0.99, max(0.0, weight))
@@ -336,7 +489,7 @@ class SecurityGuard:
             self.injection_attempt_timestamps.append(now_ts)
 
         if blocked:
-            safe_payload, _ = self.redact_pii(prompt)
+            safe_payload, _ = self.redact_pii(stripped_text or plain_prompt)
             event = {
                 "timestamp": now_ts,
                 "iso_time": datetime.now(timezone.utc).isoformat(),
@@ -344,7 +497,7 @@ class SecurityGuard:
                 "threshold": self.active_risk_threshold,
                 "high_alert_mode": self.high_alert_mode,
                 "matched_rules": matched_rules,
-                "decoded_base64_count": len(decoded_payloads),
+                "decoded_base64_count": len(all_encoded_segments),
                 "payload_preview": safe_payload[:280],
             }
             self.blocked_events.appendleft(event)
@@ -360,7 +513,48 @@ class SecurityGuard:
             blocked=blocked,
             risk_score=risk_score,
             matched_rules=matched_rules,
-            decoded_payloads=decoded_payloads,
+            decoded_payloads=all_encoded_segments,
+        )
+
+    def sanitize(self, raw_input: str | UntrustedText) -> SanitizedPrompt:
+        """Canonical taint-clearing sanitizer converting `UntrustedText` -> `SanitizedPrompt`.
+
+        1. Strips invisible Unicode tags (U+E0000..U+E007F), zero-width chars, and BiDi overrides.
+        2. Decodes & evaluates disguised leetspeak, ROT13, Base64, Hex, and homoglyph evasions.
+        3. Masks PII tokens (`[REDACTED_*]`) into a guaranteed plain `str` (never `UntrustedText`).
+        4. Seals and returns an immutable `SanitizedPrompt` verified for `RoutingDecisionState`.
+        """
+        plain_raw = "" if raw_input is None else str(raw_input)
+        stripped_text, views, obfuscations = self._build_deobfuscation_views(plain_raw)
+        scan = self.score_prompt_injection(plain_raw)
+
+        if scan.decoded_payloads:
+            obfuscations.append("encoded_payload_smuggling")
+        # Record if leetspeak or ROT13 specifically triggered rules absent in raw
+        raw_hits = {
+            r_id for r_id, _, pat in self._ADVERSARIAL_RULES if pat.search(stripped_text)
+        }
+        if set(scan.matched_rules) - raw_hits:
+            for view_name, view_txt in views:
+                if view_name in ("leetspeak_i", "leetspeak_l", "rot13") and any(
+                    pat.search(view_txt) for _, _, pat in self._ADVERSARIAL_RULES
+                ):
+                    obfuscations.append(view_name)
+
+        masked_text, entities = self.redact_pii(stripped_text)
+        # `"".join([...])` guarantees exact `type(s) is str` (stripping any str subclass taint)
+        clean_plain_str = "".join([masked_text])
+        canonical_decoded = "".join([dict(views).get("collapsed", clean_plain_str)])
+
+        return SanitizedPrompt(
+            text=clean_plain_str,
+            canonical_decoded_text=canonical_decoded,
+            risk_score=scan.risk_score,
+            blocked=scan.blocked,
+            matched_rules=tuple(scan.matched_rules),
+            redacted_entities=tuple(entities),
+            obfuscations_normalized=tuple(dict.fromkeys(obfuscations)),
+            _seal=_GUARD_CAPABILITY_SEAL,
         )
 
     def enforce_or_raise(self, prompt: str) -> InjectionScanResult:

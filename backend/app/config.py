@@ -90,6 +90,17 @@ class Settings(BaseSettings):
         default=True,
         description="Automatically redact PII (emails, phones, API keys, SSNs, Aadhaar) before upstream LLM dispatch.",
     )
+    STRICT_SECURITY_MODE: bool = Field(
+        default=False,
+        description=(
+            "Fail-closed mode: when True, cache/Redis dependency failures raise HTTP 503 "
+            "FAILED_DEPENDENCY rather than falling open."
+        ),
+    )
+    AUDIT_LOG_PATH: str = Field(
+        default="logs/audit_chain.jsonl",
+        description="Filesystem path for the SHA-256 hash-chained JSONL deterministic audit log.",
+    )
 
     # Semantic Cache Thresholds
     CACHE_SIMILARITY_THRESHOLD: float = Field(

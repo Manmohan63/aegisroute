@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   Building2,
   CheckCircle2,
+  FileCheck2,
   LayoutDashboard,
   RotateCcw,
   Shield,
@@ -12,19 +13,23 @@ import {
 } from "lucide-react";
 import {
   fetchAgentLogs,
+  fetchAuditChainStatus,
   fetchGatewayMetrics,
   fetchGuardrailPolicies,
   fetchMspIncidents,
   fetchMspTenants,
   GATEWAY_TARGET_URL,
+  replayRecordedTrace,
   resetDemoState,
 } from "@/lib/api";
 import {
   AgentLogsResponse,
+  AuditChainStatusResponse,
   GuardrailPoliciesResponse,
   MetricsResponse,
   MspIncidentsResponse,
   MspTenantsResponse,
+  ReplayTraceResponse,
 } from "@/types/aegis";
 import { KpiStrip } from "@/components/KpiStrip";
 import { DemoPlayground } from "@/components/DemoPlayground";
@@ -32,6 +37,7 @@ import { LatencyCostChart } from "@/components/LatencyCostChart";
 import { ActivityAndInspector } from "@/components/ActivityAndInspector";
 import { MspOperationsView } from "@/components/MspOperationsView";
 import { RedTeamGuardrailsView } from "@/components/RedTeamGuardrailsView";
+import { AuditProofDrawer } from "@/components/AuditProofDrawer";
 
 type ActiveTab = "gateway" | "msp" | "redteam";
 
@@ -43,31 +49,43 @@ export default function AegisRouteDashboardPage() {
   const [mspIncidents, setMspIncidents] = useState<MspIncidentsResponse | null>(null);
   const [guardrailPolicies, setGuardrailPolicies] =
     useState<GuardrailPoliciesResponse | null>(null);
+  const [auditStatus, setAuditStatus] = useState<AuditChainStatusResponse | null>(null);
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState<boolean>(false);
+  const [replayResult, setReplayResult] = useState<ReplayTraceResponse | null>(null);
+  const [replayingTraceId, setReplayingTraceId] = useState<string | null>(null);
   const [connected, setConnected] = useState<boolean>(true);
   const [resetting, setResetting] = useState<boolean>(false);
 
   const syncTelemetry = useCallback(async () => {
     try {
-      const [metricsData, agentData, tenantsData, incidentsData, guardrailsData] =
-        await Promise.all([
-          fetchGatewayMetrics(),
-          fetchAgentLogs(),
-          fetchMspTenants(),
-          fetchMspIncidents(),
-          fetchGuardrailPolicies(),
-        ]);
+      const [
+        metricsData,
+        agentData,
+        tenantsData,
+        incidentsData,
+        guardrailsData,
+        auditData,
+      ] = await Promise.all([
+        fetchGatewayMetrics(),
+        fetchAgentLogs(),
+        fetchMspTenants(),
+        fetchMspIncidents(),
+        fetchGuardrailPolicies(),
+        fetchAuditChainStatus(),
+      ]);
       setMetrics(metricsData);
       setAgentLogs(agentData);
       setMspTenants(tenantsData);
       setMspIncidents(incidentsData);
       setGuardrailPolicies(guardrailsData);
+      setAuditStatus(auditData);
       setConnected(true);
     } catch {
       setConnected(false);
     }
   }, []);
 
-  // Poll live telemetry every 2,000ms across Gateway, MSP & Guardrail Control Plane
+  // Poll live telemetry every 2,000ms across Gateway, MSP, Guardrails & Audit Chain
   useEffect(() => {
     syncTelemetry();
     const timer = setInterval(syncTelemetry, 2000);
@@ -84,11 +102,24 @@ export default function AegisRouteDashboardPage() {
     }
   };
 
+  const handleReplayTrace = async (traceId: string) => {
+    setReplayingTraceId(traceId);
+    setAuditDrawerOpen(true);
+    try {
+      const res = await replayRecordedTrace(traceId);
+      setReplayResult(res);
+      await syncTelemetry();
+    } finally {
+      setReplayingTraceId(null);
+    }
+  };
+
   const policies = agentLogs?.active_policies ?? metrics?.active_agent_policies;
   const groqChaosActive = Boolean(metrics?.chaos_state?.groq?.enabled);
   const mspIncidentCount = mspIncidents?.total_incidents ?? 0;
   const disabledGuardrailCount =
     guardrailPolicies?.rules.filter((r) => !r.enabled).length ?? 0;
+  const chainVerified = auditStatus?.chain_verified ?? true;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#080a0d] text-slate-100">
@@ -105,7 +136,7 @@ export default function AegisRouteDashboardPage() {
               </h1>
             </div>
 
-            {/* Segmented Tab Switcher: Gateway Command Center | MSP Operations | Red-Team & Agent Guardrails */}
+            {/* Segmented Tab Switcher */}
             <nav
               aria-label="Primary Control Plane Views"
               className="flex items-center p-1 rounded-lg bg-[#07090d] border border-white/[0.07] overflow-x-auto"
@@ -176,18 +207,39 @@ export default function AegisRouteDashboardPage() {
             </nav>
           </div>
 
-          {/* Right Status & Demo Reset Controls */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Right Status, Audit Proof Badge & Demo Reset Controls */}
+          <div className="flex items-center gap-2 shrink-0">
             {policies?.high_alert_mode && (
-              <span className="hidden lg:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">
+              <span className="hidden 2xl:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">
                 HIGH ALERT (0.55)
               </span>
             )}
             {policies?.aggressive_caching_mode && (
-              <span className="hidden lg:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              <span className="hidden 2xl:inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 AGGRESSIVE CACHE (0.89)
               </span>
             )}
+
+            {/* Compact Audit Proof & Replay Badge */}
+            <button
+              id="btn-audit-proof-drawer"
+              type="button"
+              onClick={() => setAuditDrawerOpen(true)}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-mono transition-colors ${
+                chainVerified
+                  ? "bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-300"
+                  : "bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-300"
+              }`}
+              title="Inspect SHA-256 hash-chained audit trail and replay any trace offline"
+            >
+              <FileCheck2 className="h-3.5 w-3.5 shrink-0" />
+              <span>{chainVerified ? "Chain Verified ✓" : "Chain Tampered !"}</span>
+              {auditStatus && (
+                <span className="hidden sm:inline text-[10px] text-slate-400 tabular-metric">
+                  #{auditStatus.total_events}
+                </span>
+              )}
+            </button>
 
             <div
               id="gateway-connection-status"
@@ -196,7 +248,7 @@ export default function AegisRouteDashboardPage() {
               {connected ? (
                 <>
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                  <span className="text-slate-300 hidden md:inline">{GATEWAY_TARGET_URL}</span>
+                  <span className="text-slate-300 hidden xl:inline">{GATEWAY_TARGET_URL}</span>
                   <span className="text-emerald-400">• 2s LIVE</span>
                 </>
               ) : (
@@ -240,6 +292,8 @@ export default function AegisRouteDashboardPage() {
                   agentLogs={agentLogs}
                   gatewayActions={metrics?.autonomous_agent_actions ?? []}
                   timeSeries={metrics?.time_series ?? []}
+                  replayingTraceId={replayingTraceId}
+                  onReplayTrace={handleReplayTrace}
                 />
               </div>
             </div>
@@ -257,6 +311,15 @@ export default function AegisRouteDashboardPage() {
           />
         )}
       </main>
+
+      <AuditProofDrawer
+        open={auditDrawerOpen}
+        auditStatus={auditStatus}
+        replayResult={replayResult}
+        replayingTraceId={replayingTraceId}
+        onReplayTrace={handleReplayTrace}
+        onClose={() => setAuditDrawerOpen(false)}
+      />
     </div>
   );
 }

@@ -47,8 +47,13 @@ import httpx
 import numpy as np
 
 from app.config import Settings, get_settings
+from app.provenance import assert_not_tainted
 
 logger = logging.getLogger("aegisroute.cache")
+
+
+class CacheBackendError(RuntimeError):
+    """Raised in STRICT_SECURITY_MODE when Redis/cache backend crashes (fail-closed)."""
 
 
 # Contraction normalization table applied prior to tokenization & polarity analysis
@@ -511,7 +516,15 @@ class SemanticCache:
         """Fetch active cache entries from Redis/Upstash or fallback in-memory store."""
         now = time.time()
 
-        if self._redis_mode == "redis-tcp" and self._redis_client is not None:
+        if getattr(self, "simulate_backend_crash", False):
+            err_msg = "Simulated Redis/Cache dependency crash during lookup."
+            if self.settings.STRICT_SECURITY_MODE:
+                raise CacheBackendError(
+                    f"FAILED_DEPENDENCY: {err_msg} Failing closed under STRICT_SECURITY_MODE=true."
+                )
+            logger.warning("%s; falling back to in-memory cache.", err_msg)
+
+        elif self._redis_mode == "redis-tcp" and self._redis_client is not None:
             try:
                 keys = await self._redis_client.smembers(self.REDIS_INDEX_KEY)
                 if not keys:
@@ -534,6 +547,10 @@ class SemanticCache:
                     await self._redis_client.srem(self.REDIS_INDEX_KEY, *expired_ids)
                 return entries, "redis-tcp"
             except Exception as exc:
+                if self.settings.STRICT_SECURITY_MODE:
+                    raise CacheBackendError(
+                        f"FAILED_DEPENDENCY: Redis read failure ({exc}) under STRICT_SECURITY_MODE=true."
+                    ) from exc
                 logger.warning("Redis read error (%s); falling back to in-memory cache.", exc)
 
         elif self._redis_mode == "upstash-rest" and self.settings.REDIS_URL:
@@ -559,6 +576,10 @@ class SemanticCache:
                             entries.append(entry)
                     return entries, "upstash-rest"
             except Exception as exc:
+                if self.settings.STRICT_SECURITY_MODE:
+                    raise CacheBackendError(
+                        f"FAILED_DEPENDENCY: Upstash REST read failure ({exc}) under STRICT_SECURITY_MODE=true."
+                    ) from exc
                 logger.warning("Upstash REST read error (%s); falling back to in-memory cache.", exc)
 
         async with self._lock:
@@ -569,6 +590,11 @@ class SemanticCache:
 
     async def _persist_entry(self, entry: CacheEntry) -> str:
         """Persist a CacheEntry to Redis/Upstash (if active) and mirror to local memory."""
+        if getattr(self, "simulate_backend_crash", False) and self.settings.STRICT_SECURITY_MODE:
+            raise CacheBackendError(
+                "FAILED_DEPENDENCY: Simulated Redis/Cache write failure under STRICT_SECURITY_MODE=true."
+            )
+
         ttl = max(1, int(entry.expires_at - time.time()))
         serialized = json.dumps(
             {
@@ -605,6 +631,10 @@ class SemanticCache:
                 await pipe.execute()
                 return "redis-tcp"
             except Exception as exc:
+                if self.settings.STRICT_SECURITY_MODE:
+                    raise CacheBackendError(
+                        f"FAILED_DEPENDENCY: Redis write failure ({exc}) under STRICT_SECURITY_MODE=true."
+                    ) from exc
                 logger.warning("Redis write error (%s); stored in-memory.", exc)
 
         elif self._redis_mode == "upstash-rest" and self.settings.REDIS_URL:
@@ -621,6 +651,10 @@ class SemanticCache:
                     await client.post(base, json=["SADD", self.REDIS_INDEX_KEY, entry.key])
                 return "upstash-rest"
             except Exception as exc:
+                if self.settings.STRICT_SECURITY_MODE:
+                    raise CacheBackendError(
+                        f"FAILED_DEPENDENCY: Upstash write failure ({exc}) under STRICT_SECURITY_MODE=true."
+                    ) from exc
                 logger.warning("Upstash REST write error (%s); stored in-memory.", exc)
 
         return "in-memory"
@@ -632,6 +666,7 @@ class SemanticCache:
         similarity_override: Optional[float] = None,
     ) -> CacheLookupResult:
         """Search vector store for a semantically equivalent prompt scoped by `tenant_id`."""
+        assert_not_tainted((prompt, tenant_id), context="SemanticCache.lookup")
         if not prompt or not prompt.strip():
             self.misses += 1
             return CacheLookupResult(hit=False)

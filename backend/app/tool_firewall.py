@@ -48,6 +48,7 @@ from httpx import ASGITransport, AsyncClient
 import yaml
 
 from app.models import ChatMessage, ToolCallFunction, ToolCallItem, ToolDefinition
+from app.provenance import assert_not_tainted
 from app.security import SecurityGuard
 
 logger = logging.getLogger("aegisroute.tool_firewall")
@@ -296,14 +297,14 @@ class PolicyEngine:
 
     def _scan_untrusted_chunk_for_indirect_injection(self, chunk_text: str, source_label: str) -> None:
         matched: list[str] = []
-        for rule_name, pattern in self._INDIRECT_INJECTION_RULES:
-            if pattern.search(chunk_text):
-                matched.append(f"{source_label}:{rule_name}")
+        sanitized_chunk = self.security_guard.sanitize(chunk_text)
+        for candidate in (str(chunk_text), sanitized_chunk.canonical_decoded_text, sanitized_chunk.text):
+            for rule_name, pattern in self._INDIRECT_INJECTION_RULES:
+                if pattern.search(candidate):
+                    matched.append(f"{source_label}:{rule_name}")
 
-        # Also run SecurityGuard adversarial scanner over untrusted tool/RAG text
-        sec_scan = self.security_guard.score_prompt_injection(chunk_text)
-        if sec_scan.risk_score >= 0.75:
-            matched.extend(f"{source_label}:{r}" for r in sec_scan.matched_rules)
+        if sanitized_chunk.risk_score >= 0.75:
+            matched.extend(f"{source_label}:{r}" for r in sanitized_chunk.matched_rules)
 
         if matched:
             self.blocked_count += 1
@@ -399,12 +400,12 @@ class PolicyEngine:
     def _inspect_and_clean_arg_value(self, value: Any, tool_name: str) -> Any:
         """Recursively inspect JSON argument values for traversal, SQLi, & untrusted URLs/emails."""
         if not self.runtime_rules.get("RULE_FORBIDDEN_TOOL_ARG", True):
-            return value
+            return str(value) if isinstance(value, str) else value
 
         arg_cfg = self.policies.get("argument_sanitization") or {}
 
         if isinstance(value, dict):
-            return {k: self._inspect_and_clean_arg_value(v, tool_name) for k, v in value.items()}
+            return {str(k): self._inspect_and_clean_arg_value(v, tool_name) for k, v in value.items()}
         if isinstance(value, list):
             return [self._inspect_and_clean_arg_value(v, tool_name) for v in value]
         if not isinstance(value, str):
@@ -471,20 +472,21 @@ class PolicyEngine:
                         tool_name=tool_name,
                     )
 
-        # 5. Sanitize any residual non-email PII (SSNs, API keys, phones, Aadhaar) inside strings
+        # 5. Sanitize any residual non-email PII & invisible Unicode via SecurityGuard.sanitize()
         #    while preserving internal emails that explicitly passed `allowed_domains` validation above.
         allowed_emails: list[str] = []
 
         def _stash_allowed_email(match: re.Match[str]) -> str:
             token = f"__AEGIS_ALLOWED_EMAIL_{len(allowed_emails)}__"
-            allowed_emails.append(match.group(0))
+            allowed_emails.append(str(match.group(0)))
             return token
 
-        stashed = self._EMAIL_RE.sub(_stash_allowed_email, value)
-        masked_str, _ = self.security_guard.redact_pii(stashed)
+        stashed = self._EMAIL_RE.sub(_stash_allowed_email, str(value))
+        sanitized_obj = self.security_guard.sanitize(stashed)
+        masked_str = sanitized_obj.text
         for idx, orig_email in enumerate(allowed_emails):
             masked_str = masked_str.replace(f"__AEGIS_ALLOWED_EMAIL_{idx}__", orig_email)
-        return masked_str
+        return str(masked_str)
 
     def inspect_and_sanitize_tool_calls(
         self,
@@ -492,10 +494,11 @@ class PolicyEngine:
         session_role: Optional[str] = None,
     ) -> list[ToolCallItem]:
         """Enforce RBAC authorization and sanitize JSON arguments on outgoing `tool_calls`."""
+        assert_not_tainted(session_role, context="PolicyEngine.inspect_and_sanitize_tool_calls.session_role")
         sanitized_calls: list[ToolCallItem] = []
 
         for tc in tool_calls:
-            fn_name = tc.function.name
+            fn_name = str(tc.function.name)
             if not self.is_tool_authorized(fn_name, session_role=session_role):
                 self.blocked_count += 1
                 raise ToolPolicyViolationError(
@@ -538,6 +541,7 @@ class PolicyEngine:
                 )
             )
 
+        assert_not_tainted(sanitized_calls, context="PolicyEngine.inspect_and_sanitize_tool_calls.output")
         return sanitized_calls
 
 

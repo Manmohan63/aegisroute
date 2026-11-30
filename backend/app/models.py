@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import Any, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidatorFunctionWrapHandler, field_validator
 
 
 class ContentPart(BaseModel):
@@ -66,6 +66,19 @@ class ChatMessage(BaseModel):
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
     tool_calls: Optional[list[ToolCallItem]] = None
+
+    @field_validator("content", mode="wrap")
+    @classmethod
+    def _preserve_untrusted_taint(
+        cls,
+        value: Any,
+        handler: ValidatorFunctionWrapHandler,
+    ) -> Any:
+        from app.provenance import UntrustedText
+
+        if isinstance(value, UntrustedText):
+            return value
+        return handler(value)
 
     def extract_text(self) -> str:
         """Flatten string or structured content blocks into plain text."""
@@ -147,6 +160,7 @@ class AegisGatewayMetadata(BaseModel):
     failover_triggered: bool = False
     primary_provider: Optional[str] = None
     tenant_id: Optional[str] = None
+    audit_hash: Optional[str] = None
 
 
 class ChatCompletionResponse(BaseModel):
@@ -227,6 +241,7 @@ class RequestLogEntry(BaseModel):
     failover: bool = False
     complexity_tier: str = "simple"
     tenant_id: Optional[str] = None
+    audit_hash: Optional[str] = None
 
 
 class AutonomousAgentAction(BaseModel):
@@ -245,6 +260,7 @@ class AutonomousAgentAction(BaseModel):
         "RunbookExecutor",
         "ToolFirewall",
         "RedTeamRunner",
+        "AuditRecorder",
     ]
     action_type: str
     severity: Literal["info", "warning", "critical"] = "info"
