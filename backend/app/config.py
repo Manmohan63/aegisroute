@@ -59,6 +59,26 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     # Upstream Provider Credentials & Optional Cache Backend
+    NEBIUS_API_KEY: Optional[str] = Field(
+        default=None,
+        description="Nebius Token Factory API key for direct inference (https://api.tokenfactory.nebius.com/v1).",
+    )
+    NEBIUS_BASE_URL: str = Field(
+        default="https://api.tokenfactory.nebius.com/v1",
+        description="Direct Nebius Token Factory OpenAI-compatible inference base URL.",
+    )
+    ENABLE_NEBIUS_PROVIDER: bool = Field(
+        default=False,
+        description="When True (or when NEBIUS_API_KEY is set), routes default complexity tiers via Nebius Token Factory.",
+    )
+    NEBIUS_FAST_MODEL: str = Field(
+        default="nebius/meta-llama/Meta-Llama-3.1-8B-Instruct-fast",
+        description="Low-latency Nebius Token Factory model for simple (<120 token) prompts.",
+    )
+    NEBIUS_REASONING_MODEL: str = Field(
+        default="nebius/nvidia/Nemotron-3.5-Super-VL",
+        description="High-capability Nebius Token Factory model (NVIDIA Nemotron 3.5 Super VL) for complex/multimodal & deep reasoning.",
+    )
     GEMINI_API_KEY: Optional[str] = Field(
         default=None,
         description="Google Gemini API key for Gemini 2.5 Flash/Pro and text-embedding-004.",
@@ -229,6 +249,12 @@ class Settings(BaseSettings):
     GEMINI_PRO_INPUT_COST_PER_1M: float = 1.25
     GEMINI_PRO_OUTPUT_COST_PER_1M: float = 5.00
 
+    NEBIUS_FAST_INPUT_COST_PER_1M: float = 0.03
+    NEBIUS_FAST_OUTPUT_COST_PER_1M: float = 0.09
+
+    NEBIUS_NEMOTRON_INPUT_COST_PER_1M: float = 0.30
+    NEBIUS_NEMOTRON_OUTPUT_COST_PER_1M: float = 0.90
+
     def estimate_cost_saved(
         self,
         model: str,
@@ -245,7 +271,17 @@ class Settings(BaseSettings):
             return round(baseline_cost, 8)
 
         model_lower = model.lower()
-        if "groq" in model_lower or "llama-3.1-8b" in model_lower:
+        if "nebius" in model_lower and "8b" in model_lower:
+            actual_cost = (
+                (prompt_tokens / 1_000_000.0) * self.NEBIUS_FAST_INPUT_COST_PER_1M
+                + (completion_tokens / 1_000_000.0) * self.NEBIUS_FAST_OUTPUT_COST_PER_1M
+            )
+        elif "nebius" in model_lower or "nemotron" in model_lower:
+            actual_cost = (
+                (prompt_tokens / 1_000_000.0) * self.NEBIUS_NEMOTRON_INPUT_COST_PER_1M
+                + (completion_tokens / 1_000_000.0) * self.NEBIUS_NEMOTRON_OUTPUT_COST_PER_1M
+            )
+        elif "groq" in model_lower or "llama-3.1-8b" in model_lower:
             actual_cost = (
                 (prompt_tokens / 1_000_000.0) * self.GROQ_8B_INPUT_COST_PER_1M
                 + (completion_tokens / 1_000_000.0) * self.GROQ_8B_OUTPUT_COST_PER_1M

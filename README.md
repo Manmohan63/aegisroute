@@ -5,7 +5,23 @@
 Point any existing OpenAI SDK, LangChain, LlamaIndex, CrewAI, or AutoGen agent (`base_url="http://localhost:8000/v1"`) at AegisRoute with zero application code changes to gain:
 - **Zero-Trust Agentic Tool Firewall (`PolicyEngine` + `policies.yaml`)**: Declarative RBAC allowlisting for OpenAI `tools` / `tool_calls`, recursive JSON argument sanitization (`../` path traversal, SQL injection, unauthorized external URLs/emails), indirect RAG/tool-output poisoning defense, and a built-in **15-vector Red-Team Audit Suite** (`POST /api/redteam/run`).
 - **Multi-Tenant MSP Isolation & Predictive Capacity Engine**: Strict per-tenant isolation (`X-Tenant-ID`: `finbank-prod`, `medcore-eu`, `retailflow-in`), differentiated SLA latency targets (`500ms` vs. `2000ms`), OLS + Holt EWMA 60-minute quota-exhaustion forecasting (`CAPACITY_CRUNCH_WARNING`), and automated `RunbookExecutor` Markdown post-mortems.
-- **Polarity-Aware Semantic Cache & Complexity FinOps Router**: Sub-3ms semantic cache `HIT`s (`cosine >= 0.92` + bidirectional negation/antonym conflict guard so `"enable"` vs. `"disable"` never collides), `< 120`-token fast-path routing to `Groq Llama 3.1 8B` vs. `Google Gemini 2.5 Flash/Pro`, tri-state circuit breakers (`CLOSED`/`OPEN`/`HALF-OPEN`), and a 5-second `AutonomousSREAgent` watchdog.
+- **Polarity-Aware Semantic Cache & Complexity FinOps Router**: Sub-3ms semantic cache `HIT`s (`cosine >= 0.92` + bidirectional negation/antonym conflict guard so `"enable"` vs. `"disable"` never collides), `< 120`-token fast-path routing (`Nebius Token Factory Llama 3.1 8B Fast` / `Groq 8B`) vs. frontier reasoning (`NVIDIA Nemotron 3.5 Super VL` on Nebius Token Factory / `Google Gemini 2.5 Flash/Pro`), tri-state circuit breakers (`CLOSED`/`OPEN`/`HALF-OPEN`), and a 5-second `AutonomousSREAgent` watchdog.
+
+---
+
+## ⚡ Nebius AI Cloud & Nebius Token Factory Integration (Dec 2026 Upgrade)
+
+AegisRoute includes native, direct-runtime integration with **Nebius Token Factory** (`POST https://api.tokenfactory.nebius.com/v1/chat/completions`) and a one-command **Nebius AI Cloud** deployment blueprint (`deploy/nebius-ai-cloud.compose.yml`):
+- **Direct Nebius Token Factory Tiering (`SmartRouter._call_nebius_token_factory_api`)**:
+  - **Fast Tier (`< 120` tokens)**: Routes directly to `meta-llama/Meta-Llama-3.1-8B-Instruct-fast` on Nebius Token Factory.
+  - **Complex, Multimodal & Deep-Reasoning Tier**: Escalates directly to **`nvidia/Nemotron-3.5-Super-VL`** on Nebius Token Factory (or explicit `model="nvidia/Nemotron-3.5-Super-VL"` / `model="nebius/..."`), passing structured multimodal content blocks and OpenAI `tools` after Zero-Trust `SecurityGuard` PII redaction and `PolicyEngine` RBAC sanitization.
+- **Tri-State Nebius Circuit Breaker & Live Telemetry (`GET /api/nebius/status`)**: Dedicated `nebius` circuit breaker (`CLOSED`/`OPEN`/`HALF-OPEN`), `POST /api/chaos/toggle` fault-injection support (`provider="nebius"`), automatic in-flight failover, and real-time FinOps cost-savings accounting.
+- **Deploy on Nebius AI Cloud VM / GPU Instance**:
+  ```bash
+  export NEBIUS_API_KEY="your-nebius-token-factory-api-key"
+  docker compose -f deploy/nebius-ai-cloud.compose.yml up --build -d
+  curl -s http://localhost:8000/api/nebius/status
+  ```
 
 ---
 

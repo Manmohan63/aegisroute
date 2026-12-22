@@ -254,6 +254,8 @@ class SmartRouter:
     GROQ_MODEL = "groq/llama-3.1-8b-instant"
     GEMINI_FLASH_MODEL = "gemini/gemini-2.5-flash"
     GEMINI_PRO_MODEL = "gemini/gemini-2.5-pro"
+    NEBIUS_FAST_MODEL = "nebius/meta-llama/Meta-Llama-3.1-8B-Instruct-fast"
+    NEBIUS_NEMOTRON_MODEL = "nebius/nvidia/Nemotron-3.5-Super-VL"
 
     _REASONING_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         ("code_block", re.compile(r"```|\bdef\s+\w+\s*\(|\bclass\s+\w+|SELECT\s+.+\s+FROM\b", re.IGNORECASE)),
@@ -313,22 +315,43 @@ class SmartRouter:
                 recovery_timeout_seconds=self.settings.CB_RECOVERY_TIMEOUT_SECONDS,
                 on_transition=self._handle_cb_transition,
             ),
+            "nebius": CircuitBreaker(
+                provider="nebius",
+                failure_threshold=self.settings.CB_FAILURE_THRESHOLD,
+                latency_threshold_ms=self.settings.CB_LATENCY_THRESHOLD_MS,
+                recovery_timeout_seconds=self.settings.CB_RECOVERY_TIMEOUT_SECONDS,
+                on_transition=self._handle_cb_transition,
+            ),
         }
 
         self.chaos_state: dict[str, ProviderChaosState] = {
             "groq": ProviderChaosState(provider="groq"),
             "gemini": ProviderChaosState(provider="gemini"),
+            "nebius": ProviderChaosState(provider="nebius"),
         }
         # Traffic weight allocation per provider (1.0 = active, 0.0 = drained by Autonomous SRE Agent)
         self.traffic_weights: dict[str, float] = {
             "groq": 1.0,
             "gemini": 1.0,
         }
+        if self._nebius_enabled():
+            self.traffic_weights["nebius"] = 1.0
+
+    def _nebius_enabled(self) -> bool:
+        return bool(
+            self.settings.ENABLE_NEBIUS_PROVIDER
+            or (self.settings.NEBIUS_API_KEY or "").strip()
+        )
 
     def shift_traffic_to_backup(self, degraded_provider: str) -> tuple[str, dict[str, float]]:
         """Shift 100% of gateway traffic away from `degraded_provider` to its healthy backup."""
         prov = degraded_provider.lower().strip()
-        backup = "gemini" if prov == "groq" else "groq"
+        if prov == "nebius":
+            backup = "gemini"
+        elif prov == "groq":
+            backup = "nebius" if self._nebius_enabled() else "gemini"
+        else:
+            backup = "nebius" if self._nebius_enabled() else "groq"
         self.traffic_weights[prov] = 0.0
         self.traffic_weights[backup] = 1.0
         return backup, dict(self.traffic_weights)
@@ -336,7 +359,9 @@ class SmartRouter:
     def reset_policy(self) -> None:
         """Restore balanced traffic weights, clear chaos rules, and close all circuit breakers."""
         self.traffic_weights = {"groq": 1.0, "gemini": 1.0}
-        for prov in ("groq", "gemini"):
+        if self._nebius_enabled():
+            self.traffic_weights["nebius"] = 1.0
+        for prov in ("groq", "gemini", "nebius"):
             self.chaos_state[prov] = ProviderChaosState(provider=prov)
             self.circuit_breakers[prov].reset()
 
@@ -408,27 +433,47 @@ class SmartRouter:
             if pattern.search(combined_text):
                 matched_signals.append(signal_name)
 
+        req_lower = (requested_model or "").strip().lower()
+        prefer_nebius = self._nebius_enabled() or req_lower in ("aegis-nebius-auto", "nebius-auto")
+
         # Determine complexity tier from token budget (< 120) and reasoning signals
         if est_tokens < self.settings.SIMPLE_PROMPT_MAX_TOKENS and not matched_signals:
             tier = "simple"
-            provider = "groq"
-            target_model = self.GROQ_MODEL
+            if prefer_nebius:
+                provider = "nebius"
+                target_model = self.settings.NEBIUS_FAST_MODEL
+            else:
+                provider = "groq"
+                target_model = self.GROQ_MODEL
         elif (
             est_tokens >= self.settings.HIGH_COMPLEXITY_MIN_TOKENS
             or len(matched_signals) >= 3
             or bool(set(matched_signals) & self._DEEP_REASONING_SIGNALS)
         ):
             tier = "deep_reasoning"
-            provider = "gemini"
-            target_model = self.GEMINI_PRO_MODEL
+            if prefer_nebius:
+                provider = "nebius"
+                target_model = self.settings.NEBIUS_REASONING_MODEL
+            else:
+                provider = "gemini"
+                target_model = self.GEMINI_PRO_MODEL
         else:
             tier = "complex"
-            provider = "gemini"
-            target_model = self.GEMINI_FLASH_MODEL
+            if prefer_nebius:
+                provider = "nebius"
+                target_model = self.settings.NEBIUS_REASONING_MODEL
+            else:
+                provider = "gemini"
+                target_model = self.GEMINI_FLASH_MODEL
 
-        # Honor explicit provider prefix if caller explicitly pinned groq/... or gemini/...
-        req_lower = (requested_model or "").strip().lower()
-        if req_lower.startswith("groq/"):
+        # Honor explicit provider prefix if caller explicitly pinned nebius/..., nvidia/..., groq/..., or gemini/...
+        if req_lower.startswith("nebius/"):
+            provider = "nebius"
+            target_model = requested_model
+        elif req_lower.startswith("nvidia/"):
+            provider = "nebius"
+            target_model = f"nebius/{requested_model}"
+        elif req_lower.startswith("groq/"):
             provider = "groq"
             target_model = requested_model
         elif req_lower.startswith("gemini/"):
@@ -454,7 +499,9 @@ class SmartRouter:
         """Update live fault-injection state for a provider (`groq` or `gemini`)."""
         prov = provider.lower().strip()
         if prov not in self.chaos_state:
-            raise ValueError(f"Unsupported provider '{provider}'. Expected 'groq' or 'gemini'.")
+            raise ValueError(
+                f"Unsupported provider '{provider}'. Expected 'groq', 'gemini', or 'nebius'."
+            )
 
         current = self.chaos_state[prov]
         new_enabled = (not current.enabled) if enabled is None else bool(enabled)
@@ -478,13 +525,21 @@ class SmartRouter:
             return set()
         parts = {p.strip().lower() for p in header_val.split(",") if p.strip()}
         if "all" in parts or "*" in parts:
-            return {"groq", "gemini"}
-        return parts & {"groq", "gemini"}
+            return {"groq", "gemini", "nebius"}
+        return parts & {"groq", "gemini", "nebius"}
 
     def _fallback_target(self, failed_provider: str, complexity: ComplexityClassification) -> tuple[str, str]:
         """Return healthy peer `(provider, model)` when primary provider is unavailable."""
-        if failed_provider == "groq":
+        if failed_provider == "nebius":
+            if complexity.tier == "simple":
+                return "groq", self.GROQ_MODEL
             return "gemini", self.GEMINI_FLASH_MODEL
+        if failed_provider == "groq":
+            if self._nebius_enabled():
+                return "nebius", self.settings.NEBIUS_FAST_MODEL
+            return "gemini", self.GEMINI_FLASH_MODEL
+        if self._nebius_enabled():
+            return "nebius", self.settings.NEBIUS_REASONING_MODEL
         return "groq", self.GROQ_MODEL
 
     async def _invoke_provider(
@@ -531,7 +586,16 @@ class SmartRouter:
 
         # 3. Real Upstream API Invocation when API Key is configured
         tool_calls_out: Optional[list[ToolCallItem]] = None
-        if provider == "groq" and (self.settings.GROQ_API_KEY or "").strip():
+        if provider == "nebius" and (self.settings.NEBIUS_API_KEY or "").strip():
+            content, p_tok, c_tok, tool_calls_out = await self._call_nebius_token_factory_api(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
+        elif provider == "groq" and (self.settings.GROQ_API_KEY or "").strip():
             content, p_tok, c_tok, tool_calls_out = await self._call_groq_api(
                 model=model,
                 messages=messages,
@@ -566,6 +630,77 @@ class SmartRouter:
             else actual_ms
         )
         return content, p_tok, c_tok, effective_ms, tool_calls_out
+
+    async def _call_nebius_token_factory_api(
+        self,
+        model: str,
+        messages: list[ChatMessage],
+        temperature: float,
+        max_tokens: int,
+        tools: Optional[list[ToolDefinition]] = None,
+        tool_choice: Optional[Any] = None,
+    ) -> tuple[Optional[str], int, int, Optional[list[ToolCallItem]]]:
+        """Dispatch direct OpenAI-compatible runtime request to Nebius Token Factory API."""
+        nebius_model = model[len("nebius/"):] if model.lower().startswith("nebius/") else model
+        serialized_messages: list[dict[str, Any]] = []
+        for m in messages:
+            if isinstance(m.content, list):
+                serialized_messages.append(
+                    {
+                        "role": m.role,
+                        "content": [
+                            p.model_dump(exclude_none=True) if hasattr(p, "model_dump") else p
+                            for p in m.content
+                        ],
+                    }
+                )
+            else:
+                serialized_messages.append({"role": m.role, "content": m.extract_text()})
+
+        payload: dict[str, Any] = {
+            "model": nebius_model,
+            "messages": serialized_messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            payload["tools"] = [t.model_dump() for t in tools]
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
+        base_url = (self.settings.NEBIUS_BASE_URL or "https://api.tokenfactory.nebius.com/v1").rstrip("/")
+        endpoint = f"{base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.settings.NEBIUS_API_KEY}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.settings.UPSTREAM_TIMEOUT_SECONDS) as client:
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                )
+            if resp.status_code >= 400:
+                raise ProviderOutageError(
+                    provider="nebius",
+                    reason=f"Nebius Token Factory HTTP {resp.status_code}: {resp.text[:160]}",
+                )
+            data = resp.json()
+            msg_data = data["choices"][0]["message"]
+            text = msg_data.get("content")
+            raw_tcs = msg_data.get("tool_calls") or []
+            parsed_tcs = [ToolCallItem(**tc) for tc in raw_tcs] if raw_tcs else None
+            usage = data.get("usage", {})
+            p_tok = int(usage.get("prompt_tokens") or self.estimate_tokens(str(serialized_messages)))
+            c_tok = int(usage.get("completion_tokens") or self.estimate_tokens(str(text or raw_tcs)))
+            return text, p_tok, c_tok, parsed_tcs
+        except ProviderOutageError:
+            raise
+        except Exception as exc:
+            raise ProviderOutageError(
+                provider="nebius", reason=f"Nebius Token Factory transport error: {exc}"
+            ) from exc
 
     async def _call_groq_api(
         self,

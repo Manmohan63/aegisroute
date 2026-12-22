@@ -181,9 +181,9 @@ class ChaosToggleRequest(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    provider: Literal["groq", "gemini"] = Field(
+    provider: Literal["groq", "gemini", "nebius"] = Field(
         default="groq",
-        description="Target upstream provider ('groq' or 'gemini').",
+        description="Target upstream provider ('groq', 'gemini', or 'nebius').",
     )
     enabled: Optional[bool] = Field(
         default=None,

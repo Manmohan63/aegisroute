@@ -208,6 +208,23 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             },
         }
 
+    @app_instance.get("/api/nebius/status")
+    async def nebius_status(request: Request) -> dict[str, Any]:
+        """Report direct Nebius Token Factory & NVIDIA Nemotron routing readiness."""
+        gw: GatewayState = request.app.state.gateway
+        api_key_configured = bool((gw.settings.NEBIUS_API_KEY or "").strip())
+        base_url = (gw.settings.NEBIUS_BASE_URL or "https://api.tokenfactory.nebius.com/v1").rstrip("/")
+        return {
+            "provider": "nebius",
+            "direct_endpoint": f"{base_url}/chat/completions",
+            "api_key_configured": api_key_configured,
+            "default_routing_active": gw.router._nebius_enabled(),
+            "fast_tier_model": gw.settings.NEBIUS_FAST_MODEL,
+            "reasoning_multimodal_model": gw.settings.NEBIUS_REASONING_MODEL,
+            "nvidia_nemotron_enabled": "nemotron" in gw.settings.NEBIUS_REASONING_MODEL.lower(),
+            "circuit_breaker": gw.router.circuit_breakers["nebius"].snapshot(),
+        }
+
     @app_instance.post("/v1/chat/completions", response_model=ChatCompletionResponse)
     async def chat_completions(
         payload: ChatCompletionRequest,
